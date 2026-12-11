@@ -1444,6 +1444,41 @@ def main_inner(ns: argparse.Namespace) -> int:
         os.replace(stream.name, path)
 
 
+MIN_FREE_BYTES = 50 * 1024 ** 3
+
+
+def docker_text(*args: str) -> str:
+    p = run(["docker", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    if p.returncode != 0:
+        raise DevrunError(f"docker {args[0]} failed: {p.stderr.decode(errors='replace').strip()}")
+    return p.stdout.decode().strip()
+
+
+def preflight_space(out: Path, receipt: dict) -> None:
+    """Read the Docker filesystem without starting a diagnostic container."""
+    free = receipt["free_bytes"] = {"host": shutil.disk_usage(out).free, "docker": None}
+    if free["host"] < MIN_FREE_BYTES:
+        raise DevrunError("less than 50 GiB free on the host")
+    endpoint = os.environ.get("DOCKER_HOST") if not os.environ.get("DOCKER_CONTEXT") else None
+    if not endpoint:
+        endpoint = docker_text("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    if not endpoint.startswith("unix://"):
+        raise DevrunError("cannot verify the filesystem of a remote Docker daemon")
+    socket = Path(endpoint.removeprefix("unix://")).resolve()
+    info = json_loads(docker_text("info", "--format", "{{json .}}"))
+    if sys.platform == "linux":
+        root = Path(info["DockerRootDir"])
+    elif sys.platform == "darwin" and socket == (Path.home() / ".orbstack/run/docker.sock").resolve():
+        root = Path.home() / "OrbStack/docker/volumes"
+        if not os.path.ismount(root.parents[1]):
+            raise DevrunError("OrbStack Docker filesystem is not mounted")
+    else:
+        raise DevrunError("cannot verify the Docker VM filesystem for this endpoint")
+    free["docker"] = shutil.disk_usage(root).free
+    if free["docker"] < MIN_FREE_BYTES:
+        raise DevrunError("less than 50 GiB free on the Docker filesystem")
+
+
 def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
     repo = Path(ns.repo).resolve()
     top = Path(os.path.realpath(git(repo, "rev-parse", "--show-toplevel")))
@@ -1476,6 +1511,11 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
     try:
         if coordinated:
             lease.claim(gate.waiter("host/docker/ in the lock store (daemon maintenance?)", ns.wait, poll=2.0))
+        preflight_space(out, receipt)
+        metadata = json_loads(docker_text("image", "inspect", "--format", "{{json .}}", image))
+        if metadata["Config"].get("Volumes"):
+            raise DevrunError(f"image {image} declares an anonymous volume")
+        receipt["image_digest"] = docker.image = metadata["Id"]
         if ns.history:
             facts = build_history(top, ns.history, work)
             tar_path, mode = work / "history.tar", "history"
