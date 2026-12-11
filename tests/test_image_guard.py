@@ -15,7 +15,7 @@ class ImageGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake = root / "git"
-            fake.write_text('#!/bin/sh\ntouch "$GUARD_READY"\nexit 1\n')
+            fake.write_text('#!/bin/sh\ntouch "$GUARD_READY"\necho \'{"event":"refused","path":"host/heavy-work"}\' >&2\nexit 1\n')
             fake.chmod(0o755)
             script = root / "operation"
             script.write_text('touch "$1"\n')
@@ -33,6 +33,21 @@ class ImageGuard(unittest.TestCase):
             self.assertFalse(receipt["registered"])
             self.assertEqual(receipt["exit_code"], 130)
             self.assertFalse((root / "ran").exists())
+
+    def test_unavailable_git_locks_returns_immediately_without_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = root / "git"
+            fake.write_text('#!/bin/sh\necho missing-command >&2\necho attempt >> "$ATTEMPTS"\nexit 1\n')
+            fake.chmod(0o755)
+            guard = Path(__file__).resolve().parents[1] / "libexec/guard-image"
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], TMPDIR=str(root),
+                       ATTEMPTS=str(root / "attempts"), GITHUB_ACTIONS="false")
+            outcome = subprocess.run([sys.executable, str(guard), "guard", str(root / "operation")],
+                                     env=env, timeout=3, capture_output=True)
+            self.assertEqual(outcome.returncode, 1)
+            self.assertIn(b"missing-command", outcome.stderr)
+            self.assertEqual((root / "attempts").read_text().splitlines(), ["attempt"])
 
     def test_cancel_during_claim_allows_the_holder_to_release_its_keys(self):
         with tempfile.TemporaryDirectory() as tmp:

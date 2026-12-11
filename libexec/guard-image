@@ -40,10 +40,21 @@ def main():
             # atomically: signalling git-locks between committing and recording its claim can
             # strand the keys. A just-admitted worker checks the cancellation marker before Bash.
             while not cancelled.exists():
-                status = subprocess.run(worker, env=env, start_new_session=True).returncode
+                conflict = False
+                with subprocess.Popen(worker, env=env, start_new_session=True, stderr=subprocess.PIPE) as attempt:
+                    for line in attempt.stderr:
+                        sys.stderr.buffer.write(line)
+                        sys.stderr.buffer.flush()
+                        if line.startswith(b'{"event":"refused"'):
+                            try:
+                                refusal = json.loads(line)
+                            except (ValueError, UnicodeError):
+                                continue
+                            conflict = bool(refusal.get("path")) and refusal.get("event") == "refused"
+                    status = attempt.wait()
                 if cancelled.exists():
                     break
-                if hosted or status != 1 or "worker" in events.read_text().splitlines():
+                if hosted or status != 1 or not conflict or "worker" in events.read_text().splitlines():
                     return status
                 if time.monotonic() - started >= 600:
                     return status
