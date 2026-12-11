@@ -1522,6 +1522,21 @@ class RunUnderSignal(StateDirEnv):
         self.assertEqual(receipt["free_bytes"]["docker"], 1)
         self.assertEqual(receipt["exit_code"], code)
 
+    def test_missing_builder_measurement_fails_closed(self):
+        with mock.patch.object(devrun, "engine_storage", return_value={"Volumes": [], "BuildCache": None}):
+            code, error = self.main("--worktree")
+        self.assertEqual(code, 2)
+        self.assertIn("omitted volumes or builder cache", error)
+        receipt = json.loads((self.out / "devrun-receipt.json").read_text())
+        self.assertEqual(receipt["audit"], "failed")
+
+    def test_low_temporary_filesystem_refuses_even_with_a_spacious_export_disk(self):
+        with mock.patch.object(devrun.shutil, "disk_usage", side_effect=[mock.Mock(free=devrun.MIN_FREE_BYTES), mock.Mock(free=1)]):
+            code, error = self.main("--worktree")
+        self.assertEqual(code, 2)
+        self.assertIn("less than 50 GiB free on the host", error)
+        self.assertFalse(any(cmd[1] in ("create", "start") for cmd in self.daemon.calls))
+
     def test_target_budget_failure_records_measurements_and_command_exit(self):
         with mock.patch.object(devrun, "TARGET_BUDGET", 100):
             code, error = self.main("--worktree")
