@@ -1412,12 +1412,44 @@ def copy_in(docker: "Docker", target_volume: str, tar_path: Path, dest: str, env
 
 
 def main_inner(ns: argparse.Namespace) -> int:
+    out = fresh_out_dir(ns.out)
+    run_id = new_run_id()
+    receipt = {
+        "run_id": run_id, "project": ns.project, "image": ns.image or f"flyingrobots/rust-dev:{ns.rust}",
+        "image_digest": None, "copy_mode": "history" if ns.history else "commit" if ns.commit else "worktree",
+        "source_sha": None, "tar_sha256": None, "command": ns.command,
+        "network": {"fetch": bool(ns.fetch), "command": "bridge" if ns.network else "none"},
+        "limits": {"cpus": ns.cpus, "memory": ns.memory, "timeout_seconds": ns.timeout, "pids": 4096},
+        "exit_code": 2, "command_exit_code": None, "duration_seconds": None, "audit": "not_started",
+        "volume_sizes": {}, "guards": {"coordinated": os.environ.get("CI") != "true"},
+    }
+    started = time.monotonic()
+    path = out / "devrun-receipt.json"
+    # Reserve this name before copying exports. Export extraction requires an exclusive create.
+    with path.open("x") as stream:
+        json.dump(receipt, stream)
+    print(f"devrun: receipt {path}", file=sys.stderr)
+    try:
+        status = execute_run(ns, out, receipt)
+        receipt["exit_code"] = status
+        return status
+    except (OSError, subprocess.SubprocessError, DevrunError) as exc:
+        receipt["error"] = str(exc)
+        raise DevrunError(str(exc)) from exc
+    finally:
+        receipt["duration_seconds"] = time.monotonic() - started
+        with tempfile.NamedTemporaryFile("w", dir=out, delete=False) as stream:
+            json.dump(receipt, stream, indent=2)
+            stream.write("\n")
+        os.replace(stream.name, path)
+
+
+def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
     repo = Path(ns.repo).resolve()
     top = Path(os.path.realpath(git(repo, "rev-parse", "--show-toplevel")))
     key = source_key(str(top))
-    out = fresh_out_dir(ns.out)
-    image = ns.image or f"flyingrobots/rust-dev:{ns.rust}"
-    run_id = new_run_id()
+    image = receipt["image"]
+    run_id = receipt["run_id"]
     docker = Docker(ns.project, run_id, image, ns.cpus, ns.memory)
     # CI machines run one job at a time and have no lock store: no slots and no registration there.
     coordinated = os.environ.get("CI") != "true"
@@ -1451,6 +1483,7 @@ def main_inner(ns: argparse.Namespace) -> int:
             mode = "commit" if ns.commit else "worktree"
             tar_path = work / "source.tar"
             facts = build_source_tar(top, mode, ns.commit, tar_path)
+        receipt.update(source_sha=facts.get("sha"), tar_sha256=facts["tar_sha256"])
         print(f"devrun: source {mode} {facts.get('sha') or '(unpinned worktree)'} {facts['tar_sha256']}", file=sys.stderr)
         if docker.exists():
             raise DevrunError(f"refused: container {docker.name} already exists (run id collision, or litter)")
@@ -1512,6 +1545,7 @@ def main_inner(ns: argparse.Namespace) -> int:
         docker.holds.append(build_lock)
         admission = gate.admit(ns.exclusive, ns.wait) if coordinated else no_hold
         status = docker.start(ns.timeout, [admission])
+        receipt["command_exit_code"] = status
         exported: List[str] = []
         for path in ns.export:
             exported += docker.export(path, out)
