@@ -398,6 +398,21 @@ if [ "$1" = 1 ]; then find /target -mindepth 1 -delete; fi
 # environment pins the compiler and clears the wrappers (docs/hygiene.md section 3).
 FETCH_COMMAND = ["bash", "-c", 'mkdir -p "$HOME" "$TMPDIR" && exec cargo fetch --locked']
 
+# Cargo refuses to update a lock that no longer matches the manifests when it runs with --locked.
+# The wording differs between cargo versions, so match any of the shapes it uses.
+STALE_LOCK_RE = re.compile(r"needs to be updated but --locked was passed|cannot update the lock file"
+                           r"|the lock file .* needs to be updated", re.IGNORECASE)
+
+
+def fetch_failure_message(output: str) -> str:
+    """The error for a failed phase-1 fetch, plus a one-line hint naming the working recipe when
+    the failure is a stale Cargo.lock."""
+    message = "cargo fetch --locked failed"
+    if STALE_LOCK_RE.search(output or ""):
+        message += ("; Cargo.lock is stale: regenerate it with a run that drops --fetch "
+                    "and adds --network --export-patch")
+    return message
+
 
 # --------------------------------------------------------------------------- #
 # Names and labels (docs/hygiene.md section 5)
@@ -926,6 +941,7 @@ class Docker:
         # Locks (a run slot, the exclusive gate, the fetch or pinned-build lock) that must stay held
         # until the running container is confirmed stopped or removed (docs/hygiene.md section 10).
         self.holds: List[Admission] = []
+        self.last_output = ""
         self.observe_attachments = False
         self.attachments = set()
         self.attachment_errors = []
@@ -1024,13 +1040,23 @@ class Docker:
         if p.returncode != 0:
             raise DevrunError(f"docker cp into {dest} failed: {p.stderr.decode(errors='replace').strip()}")
 
-    def start(self, timeout: int, holds: Iterable[Admission] = ()) -> int:
+    def start(self, timeout: int, holds: Iterable[Admission] = (), capture: bool = False) -> int:
         """Run the created container to its end. The `holds` stay held until the container is
         confirmed stopped here, or removed by remove() or cleanup(): a timeout, a signal, or an
-        error in between never releases them while the container may still run."""
+        error in between never releases them while the container may still run. With `capture`,
+        the container's output is kept in `self.last_output` and echoed to stderr instead of
+        going straight to the terminal."""
         self.holds.extend(holds)
+        self.last_output = ""
         try:
-            p = run(["docker", "start", "-a", self.name], timeout=timeout)
+            if capture:
+                p = run(["docker", "start", "-a", self.name], stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, timeout=timeout)
+                self.last_output = p.stdout.decode(errors="replace")
+                sys.stderr.write(self.last_output)
+                sys.stderr.flush()
+            else:
+                p = run(["docker", "start", "-a", self.name], timeout=timeout)
         except subprocess.TimeoutExpired:
             run(["docker", "kill", self.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             raise DevrunError(f"timeout after {timeout}s; container killed")
@@ -1387,12 +1413,15 @@ def _max_runs_default() -> int:
 
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
-    if "--" not in argv:
+    if "--" in argv:
+        i = argv.index("--")
+        head, command = argv[:i], argv[i + 1:]
+        if not command:
+            raise DevrunError("missing COMMAND after '--'")
+    elif any(a in ("-h", "--help") for a in argv):
+        head, command = argv, []
+    else:
         raise DevrunError("missing '--' before COMMAND")
-    i = argv.index("--")
-    head, command = argv[:i], argv[i + 1:]
-    if not command:
-        raise DevrunError("missing COMMAND after '--'")
     ap = argparse.ArgumentParser(prog="devrun", description="Run a command in a locked-down copy-in container.")
     ap.add_argument("project")
     ap.add_argument("repo")
@@ -1703,9 +1732,9 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
             fetch_lock = (gate.hold(f"fetch-{ns.project}.lock", f"the {ns.project} fetch lock (another run is fetching)", ns.wait,
                                     blocking=lambda s: s["project"] == ns.project and s.get("phase") in ("fetch", None))
                           if coordinated else no_hold)
-            fetched = docker.start(ns.timeout, [fetch_lock])
+            fetched = docker.start(ns.timeout, [fetch_lock], capture=True)
             if fetched != 0:
-                raise DevrunError("cargo fetch --locked failed")
+                raise DevrunError(fetch_failure_message(docker.last_output))
             docker.remove()
         # Phase 2 starts from empty volumes and a fresh copy, whatever phase 1 left behind.
         prepare(docker, target_volume, ns.evidence and not ns.fetch)
@@ -1788,6 +1817,8 @@ def main(argv: List[str]) -> int:
     except DevrunError as exc:
         print(f"devrun: {exc}", file=sys.stderr)
         return 2
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 1
 
 
 if __name__ == "__main__":

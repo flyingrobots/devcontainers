@@ -859,6 +859,20 @@ class Arguments(unittest.TestCase):
         with self.assertRaises(devrun.DevrunError):
             devrun.parse_args(["geordi", ".", "--commit", "HEAD", "true"])
 
+    def test_help_exits_zero_without_a_double_dash(self):
+        for flag in ("--help", "-h"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(devrun.main([flag]), 0)
+            self.assertIn("usage: devrun", out.getvalue())
+
+    def test_help_with_other_arguments_exits_zero(self):
+        for flag in (["--help"], ["-h"], ["--commit", "HEAD", "--help"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(devrun.main(["geordi", ".", *flag]), 0)
+            self.assertIn("usage: devrun", out.getvalue())
+
     def test_requires_command(self):
         with self.assertRaises(devrun.DevrunError):
             devrun.parse_args(["geordi", ".", "--commit", "HEAD", "--"])
@@ -1640,6 +1654,53 @@ class RunUnderSignal(StateDirEnv):
         self.assertIn(f"geordi-target-{self.key}", mounts[1])
         self.assertTrue(self.lock_free(lock))
         self.assertEqual(self.daemon.volumes[f"geordi-target-pinned-{self.key}"][devrun.ROLE_LABEL], "target-pinned")
+
+
+class StaleLockFetch(StateDirEnv):
+    """Issue #14: when phase 1 fails on cargo's stale-lock error, the failure names the working
+    recipe; another fetch failure must not claim the lock is stale."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = pathlib.Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@invalid"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        (self.repo / "x").write_text("x\n")
+        subprocess.run(git + ["add", "x"], check=True)
+        subprocess.run(git + ["commit", "-qm", "x"], check=True)
+        self.out = pathlib.Path(self.tmp.name) / "out"
+        patches = [mock.patch.object(devrun.shutil, "disk_usage", return_value=mock.Mock(free=devrun.MIN_FREE_BYTES)),
+                   mock.patch.object(devrun, "engine_storage", return_value={"Volumes": [], "BuildCache": []}),
+                   mock.patch.object(devrun.sys, "platform", "linux")]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_with_fetch_failing(self, fetch_output):
+        def stale(cmd):
+            name = self.daemon.by_ref(cmd[-1])
+            if name is not None and self.daemon.containers[name]["labels"].get(devrun.PHASE_LABEL) == "fetch":
+                return _done(cmd, 101, fetch_output)
+        self.daemon.hooks[("docker", "start")] = stale
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = devrun.main(["geordi", str(self.repo), "--worktree", "--fetch", "--max-runs", "1",
+                                "--wait", "0", "--out", str(self.out), "--", "true"])
+        return code, err.getvalue()
+
+    def test_a_stale_lock_failure_names_the_working_recipe(self):
+        code, error = self.run_with_fetch_failing(
+            b"error: the lock file /work/Cargo.lock needs to be updated but --locked was passed to prevent this\n")
+        self.assertEqual(code, 2)
+        self.assertIn("cargo fetch --locked failed", error)
+        self.assertIn("Cargo.lock is stale", error)
+        self.assertIn("--network --export-patch", error)
+
+    def test_another_fetch_failure_gets_no_lock_hint(self):
+        code, error = self.run_with_fetch_failing(b"error: failed to load source for dependency `serde`\n")
+        self.assertEqual(code, 2)
+        self.assertIn("cargo fetch --locked failed", error)
+        self.assertNotIn("Cargo.lock is stale", error)
 
 
 if __name__ == "__main__":
