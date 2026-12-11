@@ -1519,6 +1519,7 @@ class RunUnderSignal(StateDirEnv):
         self.assertIn("less than 50 GiB", error)
         self.assertFalse(any(cmd[1] in ("create", "start") for cmd in self.daemon.calls))
         receipt = json.loads((self.out / "devrun-receipt.json").read_text())
+        self.assertEqual(receipt["audit"], "failed")
         self.assertEqual(receipt["free_bytes"]["docker"], 1)
         self.assertEqual(receipt["exit_code"], code)
 
@@ -1529,6 +1530,14 @@ class RunUnderSignal(StateDirEnv):
         self.assertIn("omitted volumes or builder cache", error)
         receipt = json.loads((self.out / "devrun-receipt.json").read_text())
         self.assertEqual(receipt["audit"], "failed")
+
+    def test_truncated_storage_response_preserves_cleanup_and_receipt(self):
+        with mock.patch.object(devrun, "engine_storage", side_effect=devrun.http.client.IncompleteRead(b"")):
+            code, _ = self.main("--worktree")
+        receipt = json.loads((self.out / "devrun-receipt.json").read_text())
+        self.assertEqual((code, receipt["audit"]), (2, "failed"))
+        self.assertEqual(self.daemon.containers, {})
+        self.assertFalse(any(devrun.RUN_ID_LABEL in labels for labels in self.daemon.volumes.values()))
 
     def test_low_temporary_filesystem_refuses_even_with_a_spacious_export_disk(self):
         with mock.patch.object(devrun.shutil, "disk_usage", side_effect=[mock.Mock(free=devrun.MIN_FREE_BYTES), mock.Mock(free=1)]):

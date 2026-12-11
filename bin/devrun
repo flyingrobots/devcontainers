@@ -1648,7 +1648,11 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
         before = run_inventory()
         docker.observe_attachments = True
         receipt["audit"] = "started"
-        preflight_space(out, work, receipt)
+        try:
+            preflight_space(out, work, receipt)
+        except (OSError, ValueError, subprocess.SubprocessError, DevrunError) as exc:
+            receipt["guard_error"] = str(exc)
+            raise
         metadata = json_loads(docker_text("image", "inspect", "--format", "{{json .}}", image))
         if metadata["Config"].get("Volumes"):
             raise DevrunError(f"image {image} declares an anonymous volume")
@@ -1740,14 +1744,15 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
         # A signal that arrives now must not cut the cleanup short either.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        findings = []
+        findings = [receipt["guard_error"]] if "guard_error" in receipt else []
         docker.remove()
         if target_volume and docker.names["scratch"] in docker.volumes and docker.names["scratch"] not in docker.unconfirmed:
             try:
                 if docker.state != "absent":
                     raise DevrunError("command container removal unconfirmed; volumes unmeasured")
                 check_budgets(docker, target_volume, receipt)
-            except (OSError, subprocess.SubprocessError, ValueError, KeyError, DevrunError) as exc:
+            except Exception as exc:
+                # Storage diagnostics must never bypass owned-container cleanup or lease release.
                 findings.append(f"storage budget: {exc}")
         clean = docker.cleanup()
         if before is not None:
