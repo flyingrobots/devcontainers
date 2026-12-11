@@ -1641,6 +1641,7 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
     clean = False
     target_volume = None
     before = None
+    build_lock = Admission([])
     no_hold = Admission([])
     try:
         if coordinated:
@@ -1717,13 +1718,12 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
         # know that its surviving command had the machine to itself.
         docker.create(cmd, ns.network, target_volume, env, timeout=ns.timeout, admission=admission_mode)
         # The pinned-target lock comes first and admission second: a run never holds a slot or the
-        # exclusive gate while it waits for another run of its worktree. Both stay held until the
-        # container is confirmed stopped or removed (Docker.start, Docker.remove).
+        # exclusive gate while it waits for another run of its worktree. Admission ends when the command stops.
+        # The pinned target stays locked through the measurement below.
         build_lock = (gate.hold(f"pinned-{ns.project}-{key}.lock",
                                 "the pinned build target of this worktree (another --commit or --history run of it is running)",
                                 ns.wait, blocking=lambda s: target_volume in s["mounts"] and counts_as_command(s))
                       if coordinated and pinned else no_hold)
-        docker.holds.append(build_lock)
         admission = gate.admit(ns.exclusive, ns.wait) if coordinated else no_hold
         status = docker.start(ns.timeout, [admission])
         receipt["command_exit_code"] = status
@@ -1770,6 +1770,7 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
         # are released only after the record is unlocked, which marks the run dead, so that other
         # runs count the container as a survivor from the moment the locks are free.
         docker.release_holds()
+        build_lock.release()
         if not clean:
             print(f"devrun: run {run_id} left resources behind; remove them with: devrun --gc {ns.project}", file=sys.stderr)
         for p in work.glob("*"):

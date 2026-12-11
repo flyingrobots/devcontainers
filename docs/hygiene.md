@@ -5,12 +5,9 @@ is hostile. The host, its git repositories, its credentials, and other projects'
 Docker resources must stay unreachable and unchanged. The runner (`bin/devrun`)
 enforces every rule here; a rule that only lives in this file is not enforced.
 
-**Status:** `bin/devrun` enforces the rules about runs (copy-in, network
-phases, run-phase mounts, prep, outputs, names, concurrency). The litter audit,
-the receipts, and the budget checks (sections 8 and 9) are not implemented yet
-(flyingrobots/devcontainers#5): until they are, those sections are a
-specification. `scripts/build-image` and `tests/smoke-image` enforce the rules
-that apply to an image build and a smoke test.
+The runner enforces copy-in, network phases, mounts, outputs, resource names, concurrency,
+the post-run inventory and storage budgets. Each run records the result in its export directory.
+`scripts/build-image` and `tests/smoke-image` apply the image-specific guards.
 
 ## 1. Source isolation
 
@@ -154,7 +151,7 @@ symlinks resolved), so each git worktree has its own key.
 - **What a pinned run guarantees about its build.** A `--commit` or `--history`
   run without `--evidence` builds into its worktree's pinned target, which
   `--worktree` runs never use. It takes that target's lock (section 10) before its
-  command container starts and keeps it until the container has stopped. Inside
+  command container starts and keeps it through the post-command target measurement. Inside
   the container the copy gets the current time (`--commit`) or is checked out
   then (`--history`), so every source file is newer than any build output already
   in the target: cargo rebuilds the workspace's own crates from this run's copy

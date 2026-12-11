@@ -1608,6 +1608,18 @@ class RunUnderSignal(StateDirEnv):
             self.out.rmdir()
         self.assertEqual(seen, [("exclusive", "exclusive"), ("ordinary", "ordinary")])
 
+    def test_pinned_target_lock_spans_the_measurement(self):
+        held = []
+        def measuring(cmd):
+            container = self.daemon.containers[self.daemon.by_ref(cmd[-1])]
+            if container["labels"].get(devrun.PHASE_LABEL) == "measure":
+                held.append(not self.lock_free(f"pinned-geordi-{self.key}.lock"))
+        self.daemon.hooks["docker", "start"] = measuring
+        code, err = self.main("--commit", "HEAD")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(held, [True])
+        self.assertTrue(self.lock_free(f"pinned-geordi-{self.key}.lock"))
+
     def test_a_pinned_run_holds_its_targets_lock_while_the_command_runs_and_a_worktree_run_does_not(self):
         lock = f"pinned-geordi-{self.key}.lock"
         held = []

@@ -36,8 +36,20 @@ def main():
         started, status = time.monotonic(), 2
         print(f"{script}: guard receipt {receipt}", file=sys.stderr, flush=True)
         try:
-            status = subprocess.run(worker, env=env, start_new_session=True).returncode
-            return status
+            with subprocess.Popen(worker, env=env, start_new_session=True) as supervisor:
+                while not cancelled.exists():
+                    try:
+                        status = supervisor.wait(timeout=0.25)
+                        return status
+                    except subprocess.TimeoutExpired:
+                        pass
+                # Signal only the lock supervisor. While acquiring, its TERM trap releases its
+                # own claim. When a worker is active, Bash waits for that worker to finish first.
+                if not hosted and supervisor.poll() is None:
+                    supervisor.terminate()
+                supervisor.wait()
+                status = 130
+                return status
         finally:
             reached = set(events.read_text().splitlines())
             receipt.write_text(json.dumps({"command": [script, *args], "hosted": hosted,
