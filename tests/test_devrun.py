@@ -1513,7 +1513,7 @@ class RunUnderSignal(StateDirEnv):
         self.assertIn("foreign-volume", self.daemon.volumes)
 
     def test_low_space_refuses_before_container_creation_and_writes_a_receipt(self):
-        with mock.patch.object(devrun.shutil, "disk_usage", side_effect=[mock.Mock(free=devrun.MIN_FREE_BYTES), mock.Mock(free=1)]):
+        with mock.patch.object(devrun.shutil, "disk_usage", side_effect=[mock.Mock(free=devrun.MIN_FREE_BYTES), mock.Mock(free=devrun.MIN_FREE_BYTES), mock.Mock(free=1)]):
             code, error = self.main("--worktree")
         self.assertEqual(code, 2)
         self.assertIn("less than 50 GiB", error)

@@ -3,15 +3,12 @@
 # offline container named devcontainers-dev-run (docs/hygiene.md sections 2, 3, 5, 7, 10).
 # On the workstation the whole test runs under the same git-locks keys as scripts/build-image.
 set -euo pipefail
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  exec python3 "$(dirname "$0")/../libexec/guard-image" guard "$0" "$@"
+fi
 version="${1:?usage: tests/smoke-image <rust-version>}"
 image="flyingrobots/rust-dev:$version"
 name=devcontainers-dev-run
-
-if [[ "${GITHUB_ACTIONS:-}" != "true" && -z "${DEVCONTAINERS_LOCK_HELD:-}" ]]; then
-  exec env GIT_LOCKS_STORE="${GIT_LOCKS_STORE:-/Users/Shared/git-locks/workstation.git}" DEVCONTAINERS_LOCK_HELD=1 \
-    git locks with --job "devcontainers-smoke-$(uuidgen)" --holder "${USER:-agent}-smoke-image" \
-    --ttl 900 --wait 600 --note "smoke $image" host/heavy-work host/docker/devcontainers-dev-run/ -- "$0" "$@"
-fi
 
 # deadline SECONDS COMMAND...: run COMMAND; after SECONDS, kill it with SIGKILL and return 124. A
 # plain alarm is not enough: docker run and docker start -a forward SIGALRM to the container instead
@@ -47,6 +44,7 @@ trap leftover_check EXIT
 # conflict that this test reports, not litter that a fresh random name would hide.
 run_in() {
   local leftover
+  echo leftover-container >> "$DEVCONTAINERS_GUARD_EVENTS"
   leftover="$(docker ps -a -q --filter "name=^${name}\$")" || fail "could not list containers"
   [[ -z "$leftover" ]] || fail "leftover container $name exists (interrupted run?); inspect it, then: docker rm -f $name"
   docker create --name "$name" \

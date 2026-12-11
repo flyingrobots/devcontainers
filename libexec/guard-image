@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Bound one image operation below its workstation lease and record the guards it reached."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+
+def main():
+    mode, script, *args = sys.argv[1:]
+    build = Path(script).name == "build-image"
+    seconds = 2300 if build else 840
+    if mode == "guard":
+        store = os.environ.get("GIT_LOCKS_STORE", "/Users/Shared/git-locks/workstation.git")
+        hosted = (sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS") == "true"
+                  and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and not Path(store).exists())
+        env = dict(os.environ, GIT_LOCKS_STORE=store, DEVCONTAINERS_HOSTED_WORKER="1" if hosted else "0")
+        out = Path(tempfile.mkdtemp(prefix="devcontainers-image-"))
+        events, receipt = out / "guards", out / "receipt.json"
+        events.touch()
+        env["DEVCONTAINERS_GUARD_EVENTS"] = str(events)
+        worker = [sys.executable, __file__, "worker", script, *args]
+        if not hosted:
+            worker = ["git", "locks", "with", "--job", f"devcontainers-image-{uuid.uuid4()}",
+                      "--holder", Path(script).name, "--ttl", str(seconds + 60), "--wait", "600",
+                      "--note", Path(script).name, "host/heavy-work", "host/docker/devcontainers-dev-run/", "--", *worker]
+        started, status = time.monotonic(), 2
+        print(f"{script}: guard receipt {receipt}", file=sys.stderr, flush=True)
+        try:
+            status = subprocess.run(worker, env=env).returncode
+            return status
+        finally:
+            reached = set(events.read_text().splitlines())
+            receipt.write_text(json.dumps({"command": [script, *args], "hosted": hosted,
+                "registered": not hosted and "worker" in reached, "deadline_seconds": seconds,
+                "checks_started": sorted(reached - {"worker"}), "exit_code": status,
+                "duration_seconds": time.monotonic() - started}, indent=2) + "\n")
+    if mode != "worker":
+        return 2
+    with open(os.environ["DEVCONTAINERS_GUARD_EVENTS"], "a") as stream:
+        stream.write("worker\n")
+    process = subprocess.Popen(["bash", "-c", 'script=$1; shift; source "$script"', "image-worker", script, *args],
+                               start_new_session=True)
+    try:
+        return process.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        print(f"{script}: exceeded {seconds} second deadline", file=sys.stderr)
+        return 124
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

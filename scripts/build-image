@@ -5,13 +5,16 @@
 # refuses to start below 50 GiB free on the host or in the Docker VM (section 8). Time budget inside
 # the lease: base pull 300 s + free-space check 60 s + build 1800 s = 2160 s, below the 2400 s lease.
 set -euo pipefail
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  exec python3 "$(dirname "$0")/../libexec/guard-image" guard "$0" "$@"
+fi
 version="${1:?usage: scripts/build-image <rust-version> [rust-dev|rust-dev-node]}"
 family="${2:-rust-dev}"
 case "$family" in
   rust-dev|rust-dev-node) ;;
   *) echo "build-image: unknown image family: $family" >&2; exit 2 ;;
 esac
-root="$(cd "$(dirname "$0")/.." && pwd)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 base="$(awk -v v="$version" '$1 == v { print $2 }' "$root/images/rust-dev/base-digests")"
 if [[ -z "$base" ]]; then
   echo "build-image: no pinned digest for Rust $version in images/rust-dev/base-digests" >&2
@@ -56,15 +59,8 @@ if [[ "$driver" != "docker" ]]; then
 fi
 
 # GitHub Actions runners are single-use machines with no shared git-locks store. Keep the timeout.
-if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+if [[ "${DEVCONTAINERS_HOSTED_WORKER:-}" == 1 ]]; then
   exec timeout "$timeout_s" "${build[@]}"
-fi
-
-if [[ -z "${DEVCONTAINERS_LOCK_HELD:-}" ]]; then
-  # Default store: the shared workstation store on this macOS machine.
-  exec env GIT_LOCKS_STORE="${GIT_LOCKS_STORE:-/Users/Shared/git-locks/workstation.git}" DEVCONTAINERS_LOCK_HELD=1 \
-    git locks with --job "devcontainers-build-$(uuidgen)" --holder "${USER:-agent}-build-image" \
-    --ttl 2400 --wait 600 --note "build $tag" host/heavy-work host/docker/devcontainers-dev-run/ -- "$0" "$@"
 fi
 
 # perl is the timeout tool, because macOS has no coreutils timeout by default.
@@ -90,11 +86,13 @@ case "$storage" in
   *) echo "build-image: cannot check free space for Docker storage driver '$storage'; use overlay2 or overlayfs" >&2; exit 3 ;;
 esac
 min_kib=$((50 * 1024 * 1024))
+echo host-free-space >> "$DEVCONTAINERS_GUARD_EVENTS"
 host_free="$(df -Pk "$root" | awk 'NR == 2 { print $4 }')"
 run_name=devcontainers-dev-run
 run_id="build-$(uuidgen)"
 # A leftover from an interrupted run stays for inspection; this script never removes it. A failed
 # listing stops the script (set -e), so an error never reads as "no leftover".
+echo leftover-container >> "$DEVCONTAINERS_GUARD_EVENTS"
 leftover="$(docker ps -a -q --filter "name=^${run_name}\$")"
 if [[ -n "$leftover" ]]; then
   echo "build-image: leftover container $run_name exists (interrupted run?); inspect it, then: docker rm -f $run_name" >&2
@@ -102,6 +100,7 @@ if [[ -n "$leftover" ]]; then
 fi
 # The deadline stops only the docker client, so on failure remove the container this run started. It
 # carries this run's own label, so a container that someone else created under the name stays.
+echo docker-free-space >> "$DEVCONTAINERS_GUARD_EVENTS"
 vm_out="$(deadline 60 docker run --rm --pull never --name "$run_name" --network none \
   --label org.flyingrobots.owner=devcontainers --label org.flyingrobots.role=dev-run \
   --label "org.flyingrobots.run=$run_id" \

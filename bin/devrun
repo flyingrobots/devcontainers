@@ -1236,7 +1236,7 @@ def _inspect(kind: List[str], names: List[str], listing: Callable[[], Set[str]])
     """
     if not names:
         return []
-    p = run(["docker", *kind, "inspect", *names], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = run(["docker", *kind, "inspect", *names], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     what = f"docker {' '.join(kind)} inspect"
     err = p.stderr.decode(errors="replace").strip()
     try:
@@ -1472,6 +1472,12 @@ def copy_in(docker: "Docker", target_volume: str, tar_path: Path, dest: str, env
     docker.remove()
 
 
+def hosted_ci() -> bool:
+    return (sys.platform == "linux" and os.environ.get("CI") == "true"
+            and os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and not Path(os.environ.get("GIT_LOCKS_STORE", LOCK_STORE)).exists())
+
+
 def main_inner(ns: argparse.Namespace) -> int:
     out = fresh_out_dir(ns.out)
     run_id = new_run_id()
@@ -1482,7 +1488,7 @@ def main_inner(ns: argparse.Namespace) -> int:
         "network": {"fetch": bool(ns.fetch), "command": "bridge" if ns.network else "none"},
         "limits": {"cpus": ns.cpus, "memory": ns.memory, "timeout_seconds": ns.timeout, "pids": 4096},
         "exit_code": 2, "command_exit_code": None, "duration_seconds": None, "audit": "not_started",
-        "volume_sizes": {}, "guards": {"coordinated": os.environ.get("CI") != "true"},
+        "volume_sizes": {}, "guards": {"coordinated": not hosted_ci()},
     }
     started = time.monotonic()
     path = out / "devrun-receipt.json"
@@ -1518,9 +1524,9 @@ def docker_text(*args: str) -> str:
     return p.stdout.decode().strip()
 
 
-def preflight_space(out: Path, receipt: dict) -> None:
+def preflight_space(out: Path, work: Path, receipt: dict) -> None:
     """Read the Docker filesystem without starting a diagnostic container."""
-    free = receipt["free_bytes"] = {"host": shutil.disk_usage(out).free, "docker": None}
+    free = receipt["free_bytes"] = {"host": min(shutil.disk_usage(out).free, shutil.disk_usage(work).free), "docker": None}
     if free["host"] < MIN_FREE_BYTES:
         raise DevrunError("less than 50 GiB free on the host")
     endpoint = os.environ.get("DOCKER_HOST") if not os.environ.get("DOCKER_CONTEXT") else None
@@ -1583,14 +1589,19 @@ def check_budgets(docker: Docker, target: str, receipt: dict) -> None:
         raise DevrunError("invalid Docker volume measurement")
     usage = engine_storage(receipt["docker_socket"])
     targets = {target: measured["/target"]}
-    for v in usage.get("Volumes") or []:
+    if not all(isinstance(usage.get(key), list) for key in ("Volumes", "BuildCache")):
+        raise DevrunError("Docker storage accounting omitted volumes or builder cache")
+    for v in usage["Volumes"]:
         labels = v.get("Labels") or {}
         if v["Name"] != target and labels.get(OWNER_LABEL) == docker.project and labels.get(ROLE_LABEL) in (*TARGET_ROLES, "target-evidence"):
             size = (v.get("UsageData") or {}).get("Size", -1)
             if size < 0:
                 raise DevrunError(f"no size available for target {v['Name']}")
             targets[v["Name"]] = size
-    builder = sum(record["Size"] for record in usage.get("BuildCache") or [])
+    sizes = [record["Size"] for record in usage["BuildCache"]]
+    if any(type(size) is not int or size < 0 for size in sizes):
+        raise DevrunError("Docker reported an invalid builder cache size")
+    builder = sum(sizes)
     receipt["volume_sizes"] = {"targets": targets, "scratch": measured["/scratch"], "logs": measured["/scratch/logs"],
                                "builder_cache": builder}
     for name, actual, budget in (("targets and builder cache", sum(targets.values()) + builder, TARGET_BUDGET),
@@ -1608,7 +1619,7 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
     run_id = receipt["run_id"]
     docker = Docker(ns.project, run_id, image, ns.cpus, ns.memory)
     # CI machines run one job at a time and have no lock store: no slots and no registration there.
-    coordinated = os.environ.get("CI") != "true"
+    coordinated = not hosted_ci()
     directory = state_dir()
     gate = Gate(directory, ns.max_runs, survivors=Survivors(directory))
     admission_mode = "exclusive" if ns.exclusive else "ordinary"
@@ -1637,7 +1648,7 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
         before = run_inventory()
         docker.observe_attachments = True
         receipt["audit"] = "started"
-        preflight_space(out, receipt)
+        preflight_space(out, work, receipt)
         metadata = json_loads(docker_text("image", "inspect", "--format", "{{json .}}", image))
         if metadata["Config"].get("Volumes"):
             raise DevrunError(f"image {image} declares an anonymous volume")
@@ -1722,14 +1733,19 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
             raise DevrunError(f"container {docker.name} still exists after removal")
         print(f"devrun: exit {status}; exports in {out}: {', '.join(exported) or 'none'}", file=sys.stderr)
         return status
+    except (OSError, subprocess.SubprocessError, DevrunError) as exc:
+        receipt["operation_error"] = str(exc)
+        raise
     finally:
         # A signal that arrives now must not cut the cleanup short either.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         findings = []
         docker.remove()
-        if docker.state == "absent" and target_volume and docker.names["scratch"] in docker.volumes and docker.names["scratch"] not in docker.unconfirmed:
+        if target_volume and docker.names["scratch"] in docker.volumes and docker.names["scratch"] not in docker.unconfirmed:
             try:
+                if docker.state != "absent":
+                    raise DevrunError("command container removal unconfirmed; volumes unmeasured")
                 check_budgets(docker, target_volume, receipt)
             except (OSError, subprocess.SubprocessError, ValueError, KeyError, DevrunError) as exc:
                 findings.append(f"storage budget: {exc}")

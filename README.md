@@ -106,7 +106,7 @@ Runs do not wait for each other unless the machine is full. The rules are in
   the read-only root).
 - `--commit` and `--history` runs of one worktree take turns on that worktree's
   pinned build target (below).
-- With `CI=true` none of this coordination applies; CI machines run one job.
+- Single-use GitHub-hosted Linux jobs run without workstation coordination. A self-hosted runner retains the locks.
 - Runs register `host/docker/<project>-dev-run-<id>/` in the workstation
   git-locks store for visibility; without git-locks they run unregistered.
 

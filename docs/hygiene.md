@@ -163,7 +163,7 @@ symlinks resolved), so each git worktree has its own key.
   time refresh and the end of the command, so the result does not depend on what
   else runs. Limits: the command itself can still change the copy before it
   builds, a build script can leave files in the target that a later pinned run
-  reads (the target is still not evidence), and with `CI=true` there is no lock,
+  reads (the target is still not evidence), and on a single-use GitHub-hosted Linux runner there is no lock,
   which is safe only because a CI machine runs one job. The cost is a second
   target per worktree that runs both modes, and pinned runs of one worktree run
   their command phases one at a time; runs from different worktrees, and
@@ -391,7 +391,7 @@ to themselves.
   are active. A refusal (the key is covered by such a claim) makes the run wait.
   A missing `git-locks`, a broken store, or a failed call prints one line and
   the run goes on unregistered.
-- **CI.** With `CI=true` (a single-use CI machine) there are no slots, no
+- **CI.** On a single-use GitHub-hosted Linux runner there are no slots, no
   exclusive gate, no fetch lock, and no registration. The liveness file is still
   written, so `--gc` works there too.
 - `scripts/build-image` and `tests/smoke-image` still claim `host/heavy-work`
