@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Shellcheck
-        run: shellcheck scripts/* tests/smoke-image tests/integration-devrun
+        run: shellcheck scripts/* tests/smoke-image tests/smoke-node-image tests/integration-devrun
       - name: Build flyingrobots/rust-dev:1.96.0
         run: scripts/build-image 1.96.0
       - name: Smoke test
@@ -32,3 +32,7 @@ jobs:
         run: bin/devrun devcontainers . --commit HEAD -- python3 -m unittest discover -s tests
       - name: devrun integration test (real Docker)
         run: tests/integration-devrun
+      - name: Build the browser image from the local Rust image
+        run: scripts/build-image 1.96.0 rust-dev-node
+      - name: Install, reuse and launch Chromium, Firefox and WebKit
+        run: bin/devrun devcontainers-node . --commit HEAD --image flyingrobots/rust-dev-node:1.96.0 --network -- bash tests/smoke-node-image

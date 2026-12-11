@@ -10,12 +10,12 @@ mountpoint -q /scratch
 test ! -e "$PLAYWRIGHT_BROWSERS_PATH"
 playwright-core install chromium firefox webkit
 snapshot() {
-  find "$PLAYWRIGHT_BROWSERS_PATH" -type f -printf '%i %T@ %s %p\n' | LC_ALL=C sort | sha256sum
+  find "$PLAYWRIGHT_BROWSERS_PATH" -name .links -prune -o -type f -printf '%i %T@ %s %p\n' | LC_ALL=C sort | sha256sum
 }
 before="$(snapshot)"
 # An offline repeat must succeed and preserve every file in the installed browser trees.
 HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 \
-  NO_PROXY='' playwright-core install chromium firefox webkit
+  NO_PROXY='' PLAYWRIGHT_DOWNLOAD_HOST=http://127.0.0.1:1 playwright-core install chromium firefox webkit
 test "$(snapshot)" = "$before"
 node --input-type=module <<'JS'
 import { chromium, firefox, webkit } from '/usr/local/lib/node_modules/playwright-core/index.mjs';

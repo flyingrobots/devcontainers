@@ -133,6 +133,7 @@ symlinks resolved), so each git worktree has its own key.
 | Resource | Name | Role label | Lifetime |
 | --- | --- | --- | --- |
 | Base image | `flyingrobots/rust-dev:<rust-version>` | `base-image` | Until a new toolchain replaces it |
+| Browser development image | `flyingrobots/rust-dev-node:<rust-version>`, built from the local Rust base | `browser-image` | Until its toolchain is replaced; browser downloads live in per-run scratch |
 | Upstream base, the build input | `rust@sha256:<digest>` from `images/rust-dev/base-digests`, pulled by digest. It carries only upstream labels. Keep it while its digest line exists; after removing the line, remove it with `docker image rm`. | none (upstream image) | As left |
 | Run container | `<project>-dev-run-<run-id>`, also labelled with the run id, `org.flyingrobots.phase=<prep\|copy\|fetch\|command>`, `org.flyingrobots.timeout=<seconds>`, and on the command container `org.flyingrobots.admission=<ordinary\|exclusive>` (section 10 uses them when its runner has died) | `dev-run` | One run; removed by the run |
 | Cargo registry cache, at `/usr/local/cargo/registry` | `<project>-cargo-registry` (per project: no cross-project cache poisoning) | `cargo-registry` | Kept |

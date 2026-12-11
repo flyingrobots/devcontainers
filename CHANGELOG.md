@@ -65,6 +65,8 @@ version numbers yet, so changes are listed under Unreleased.
 
 ### Added
 
+- Optional Rust browser image with pinned Node, pnpm and Playwright. Its guarded smoke test installs Chromium, Firefox and WebKit on the run's scratch volume and opens a page in each engine.
+
 - A cap on concurrent command phases: `--max-runs N` or `DEVRUN_MAX_RUNS`
   (default 4), with a waiting message and a `--wait` limit.
 - `--exclusive`, which runs a command phase alone on the machine, for
