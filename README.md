@@ -26,6 +26,27 @@ version. The image runs as UID 10001. Mount points for the named volumes:
 `/work` (the copy), `/scratch` (inputs, logs, exports), `/target` (build output),
 `/usr/local/cargo/registry`, and `/usr/local/cargo/git` (cargo caches).
 
+### Browser gates
+
+Build the parent first, then the optional browser image. The workstation build
+uses the same lock, storage and timeout checks as the Rust image.
+
+```sh
+scripts/build-image 1.96.0
+scripts/build-image 1.96.0 rust-dev-node
+bin/devrun devcontainers-node . --commit HEAD --image flyingrobots/rust-dev-node:1.96.0 --network -- bash tests/smoke-node-image
+```
+
+The browser image pins Node 24.24.0, pnpm 10.30.0 (via Corepack) and
+Playwright 1.65.1. It contains the Linux system libraries for Chromium, Firefox
+and WebKit. Inside a network-enabled command phase, run
+`playwright-core install chromium firefox webkit` before invoking a browser
+gate. Playwright stores the binaries in `/scratch/ms-playwright` on that run's
+scratch volume. Multiple installs in the same run reuse the downloads. Each
+new devrun receives fresh scratch space. Projects using their own Playwright
+dependency should match its release to the image's installed CLI.
+
+
 ## Run a repository's gates: `bin/devrun`
 
 `bin/devrun` (Python 3.9+, standard library only) copies a repository into
