@@ -22,6 +22,7 @@ import argparse
 import datetime
 import fcntl
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -31,6 +32,7 @@ import shlex
 import shutil
 import signal
 import stat
+import socket
 import subprocess
 import sys
 import tarfile
@@ -1233,7 +1235,7 @@ def _inspect(kind: List[str], names: List[str], listing: Callable[[], Set[str]])
         raise DevrunError(f"{what} printed something that is not JSON: {err}")
     if not isinstance(found, list):
         raise DevrunError(f"{what} printed something that is not a list: {err}")
-    key = "Id" if kind == ["container"] else "Name"
+    key = "Name" if kind == ["volume"] else "Id"
     printed = {d.get(key) for d in found if isinstance(d, dict)}
     missing = [n for n in names if n not in printed]
     if p.returncode != 0 or missing:
@@ -1243,6 +1245,54 @@ def _inspect(kind: List[str], names: List[str], listing: Callable[[], Set[str]])
         if still:
             raise DevrunError(f"{what} failed for {', '.join(sorted(still))}, which still exist: {err}")
     return found
+
+
+def run_inventory() -> dict:
+    """Snapshot by immutable identity where Docker supplies one; keep names and labels."""
+    inventory = {}
+    for kind, arguments in (("container", ["ps", "-aq", "--no-trunc"]),
+                            ("volume", ["volume", "ls", "-q"]),
+                            ("network", ["network", "ls", "-q", "--no-trunc"]),
+                            ("image", ["image", "ls", "-aq", "--no-trunc"])):
+        def listed():
+            return set(docker_text(*arguments).split())
+
+        for item in _inspect([kind], sorted(listed()), listed):
+            labels = (item.get("Config") or {}).get("Labels") if kind in ("container", "image") else item.get("Labels")
+            name = (item.get("Name") or "").lstrip("/")
+            if kind == "image":
+                name = ",".join(item.get("RepoTags") or [])
+            key = item.get("Id") or name
+            inventory[kind, key] = {"name": name, "labels": labels or {}}
+    return inventory
+
+
+def audit_litter(before: dict, after: dict, docker: Docker) -> list:
+    errors = []
+    for (kind, key), item in after.items():
+        name, labels = item["name"], item["labels"]
+        owner, role, run_id = labels.get(OWNER_LABEL), labels.get(ROLE_LABEL), labels.get(RUN_ID_LABEL)
+        if kind == "container" and name == docker.name:
+            errors.append(f"container {name}")
+            continue
+        if (kind, key) in before and before[kind, key] == item:
+            continue
+        this_name = name in docker.names.values()
+        if owner != docker.project and not this_name and run_id != docker.run_id:
+            continue
+        if owner == docker.project and run_id and run_id != docker.run_id and not this_name:
+            if RUN_ID_RE.fullmatch(run_id) and name in run_resource_names(owner, run_id).values():
+                continue
+        if kind == "volume" and owner == docker.project and not run_id:
+            if role in ("cargo-registry", "cargo-git") and name == f"{owner}-{role}":
+                continue
+            path, source = labels.get(SOURCE_PATH_LABEL), labels.get(SOURCE_KEY_LABEL)
+            if role in TARGET_ROLES and path and source == source_key(path) and name == target_volume_name(owner, source, role):
+                continue
+        if kind == "image" and owner == "devcontainers" and role == "base-image" and name.startswith("flyingrobots/"):
+            continue
+        errors.append(f"{kind} {name or key}")
+    return sorted(errors)
 
 
 def docker_inventory(project: str) -> tuple:
@@ -1444,6 +1494,9 @@ def main_inner(ns: argparse.Namespace) -> int:
         os.replace(stream.name, path)
 
 
+TARGET_BUDGET = 20 * 1024 ** 3
+SCRATCH_BUDGET = 4 * 1024 ** 3
+LOG_BUDGET = 128 * 1024 ** 2
 MIN_FREE_BYTES = 50 * 1024 ** 3
 
 
@@ -1465,6 +1518,7 @@ def preflight_space(out: Path, receipt: dict) -> None:
     if not endpoint.startswith("unix://"):
         raise DevrunError("cannot verify the filesystem of a remote Docker daemon")
     socket = Path(endpoint.removeprefix("unix://")).resolve()
+    receipt["docker_socket"] = str(socket)
     info = json_loads(docker_text("info", "--format", "{{json .}}"))
     if sys.platform == "linux":
         root = Path(info["DockerRootDir"])
@@ -1477,6 +1531,62 @@ def preflight_space(out: Path, receipt: dict) -> None:
     free["docker"] = shutil.disk_usage(root).free
     if free["docker"] < MIN_FREE_BYTES:
         raise DevrunError("less than 50 GiB free on the Docker filesystem")
+
+
+def engine_storage(endpoint: str) -> dict:
+    """Read exact byte counts from the local engine; CLI tables round these counts."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(90)
+        connection.connect(endpoint)
+        connection.sendall(b"GET /system/df?type=volume&type=build-cache HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+        with http.client.HTTPResponse(connection) as response:
+            response.begin()
+            if response.status != 200:
+                raise DevrunError(f"Docker storage accounting returned HTTP {response.status}")
+            return json.load(response)
+
+
+def check_budgets(docker: Docker, target: str, receipt: dict) -> None:
+    # Only this run's already-created scratch and target are mounted. Query the engine for the
+    # other targets, so a concurrently removed evidence volume can never be re-created by name.
+    args = ["docker", "create", "--name", docker.name, *docker.labels("dev-run", {PHASE_LABEL: "measure", TIMEOUT_LABEL: "120"}),
+            "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--user", f"{UID}:{GID}", "--pids-limit", "32", "--cpus", "0.5", "--memory", "128m", "--memory-swap", "128m",
+            "--mount", f"type=volume,src={target},dst=/target,readonly,volume-nocopy",
+            "--mount", f"type=volume,src={docker.names['scratch']},dst=/scratch,readonly,volume-nocopy",
+            "--entrypoint", "sh", docker.image, "-ec",
+            'du -skx /target /scratch; if test -d /scratch/logs; then du -skx /scratch/logs; else echo "0 /scratch/logs"; fi']
+    docker.state = "uncertain"
+    p = run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if p.returncode:
+        raise DevrunError(f"could not create measuring container: {p.stderr.decode(errors='replace')}")
+    docker.state = "created"
+    p = run(["docker", "start", "-a", docker.name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    if p.returncode:
+        raise DevrunError(f"volume measurement failed: {p.stderr.decode(errors='replace')}")
+    measured = {}
+    for line in p.stdout.decode().splitlines():
+        size, path = line.split()
+        measured[path] = int(size) * 1024
+    if set(measured) != {"/target", "/scratch", "/scratch/logs"} or min(measured.values()) < 0:
+        raise DevrunError("invalid Docker volume measurement")
+    usage = engine_storage(receipt["docker_socket"])
+    targets = {target: measured["/target"]}
+    for v in usage.get("Volumes") or []:
+        labels = v.get("Labels") or {}
+        if v["Name"] != target and labels.get(OWNER_LABEL) == docker.project and labels.get(ROLE_LABEL) in (*TARGET_ROLES, "target-evidence"):
+            size = (v.get("UsageData") or {}).get("Size", -1)
+            if size < 0:
+                raise DevrunError(f"no size available for target {v['Name']}")
+            targets[v["Name"]] = size
+    builder = sum(record["Size"] for record in usage.get("BuildCache") or [])
+    receipt["volume_sizes"] = {"targets": targets, "scratch": measured["/scratch"], "logs": measured["/scratch/logs"],
+                               "builder_cache": builder}
+    for name, actual, budget in (("targets and builder cache", sum(targets.values()) + builder, TARGET_BUDGET),
+                                 ("scratch", measured["/scratch"], SCRATCH_BUDGET),
+                                 ("logs", measured["/scratch/logs"], LOG_BUDGET)):
+        if actual > budget:
+            raise DevrunError(f"{name}: {actual} bytes exceeds budget {budget}")
 
 
 def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
@@ -1507,10 +1617,14 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     clean = False
+    target_volume = None
+    before = None
     no_hold = Admission([])
     try:
         if coordinated:
-            lease.claim(gate.waiter("host/docker/ in the lock store (daemon maintenance?)", ns.wait, poll=2.0))
+            receipt["guards"]["registered"] = lease.claim(gate.waiter("host/docker/ in the lock store (daemon maintenance?)", ns.wait, poll=2.0))
+        before = run_inventory()
+        receipt["audit"] = "started"
         preflight_space(out, receipt)
         metadata = json_loads(docker_text("image", "inspect", "--format", "{{json .}}", image))
         if metadata["Config"].get("Volumes"):
@@ -1600,7 +1714,23 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
         # A signal that arrives now must not cut the cleanup short either.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        findings = []
+        docker.remove()
+        if docker.state == "absent" and target_volume and docker.names["scratch"] in docker.volumes and docker.names["scratch"] not in docker.unconfirmed:
+            try:
+                check_budgets(docker, target_volume, receipt)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, DevrunError) as exc:
+                findings.append(f"storage budget: {exc}")
         clean = docker.cleanup()
+        if before is not None:
+            try:
+                findings.extend(audit_litter(before, run_inventory(), docker))
+            except (OSError, subprocess.SubprocessError, ValueError, DevrunError) as exc:
+                findings.append(f"inventory failed: {exc}")
+            if not clean:
+                findings.append(f"cleanup failed for {docker.name}")
+            receipt["audit"] = "failed" if findings else "clean"
+            receipt["audit_findings"] = findings
         lease.release()
         record.finish(clean)
         # Locks still held here belong to a container that cleanup could not confirm gone. They
@@ -1612,6 +1742,8 @@ def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
         for p in work.glob("*"):
             p.unlink()
         work.rmdir()
+        if findings:
+            raise DevrunError("resource audit: " + ", ".join(findings))
 
 
 def main(argv: List[str]) -> int:
