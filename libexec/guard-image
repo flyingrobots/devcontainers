@@ -27,7 +27,7 @@ def main():
         worker = [sys.executable, __file__, "worker", script, *args]
         if not hosted:
             worker = ["git", "locks", "with", "--job", f"devcontainers-image-{uuid.uuid4()}",
-                      "--holder", Path(script).name, "--ttl", str(seconds + 60), "--wait", "600",
+                      "--holder", Path(script).name, "--ttl", str(seconds + 60), "--wait", "0",
                       "--note", Path(script).name, "host/heavy-work", "host/docker/devcontainers-dev-run/", "--", *worker]
         cancelled = out / "cancelled"
         env["DEVCONTAINERS_CANCEL_FILE"] = str(cancelled)
@@ -36,20 +36,23 @@ def main():
         started, status = time.monotonic(), 2
         print(f"{script}: guard receipt {receipt}", file=sys.stderr, flush=True)
         try:
-            with subprocess.Popen(worker, env=env, start_new_session=True) as supervisor:
-                while not cancelled.exists():
-                    try:
-                        status = supervisor.wait(timeout=0.25)
-                        return status
-                    except subprocess.TimeoutExpired:
-                        pass
-                # Signal only the lock supervisor. While acquiring, its TERM trap releases its
-                # own claim. When a worker is active, Bash waits for that worker to finish first.
-                if not hosted and supervisor.poll() is None:
-                    supervisor.terminate()
-                supervisor.wait()
-                status = 130
-                return status
+            # A single attempt never waits for a busy claim. Let an in-flight claim finish
+            # atomically: signalling git-locks between committing and recording its claim can
+            # strand the keys. A just-admitted worker checks the cancellation marker before Bash.
+            while not cancelled.exists():
+                status = subprocess.run(worker, env=env, start_new_session=True).returncode
+                if cancelled.exists():
+                    break
+                if hosted or status != 1 or "worker" in events.read_text().splitlines():
+                    return status
+                if time.monotonic() - started >= 600:
+                    return status
+                for _ in range(10):
+                    if cancelled.exists():
+                        break
+                    time.sleep(0.1)
+            status = 130
+            return status
         finally:
             reached = set(events.read_text().splitlines())
             receipt.write_text(json.dumps({"command": [script, *args], "hosted": hosted,

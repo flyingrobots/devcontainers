@@ -15,7 +15,7 @@ class ImageGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake = root / "git"
-            fake.write_text('#!/bin/sh\ntouch "$GUARD_READY"\nexec sleep 30\n')
+            fake.write_text('#!/bin/sh\ntouch "$GUARD_READY"\nexit 1\n')
             fake.chmod(0o755)
             script = root / "operation"
             script.write_text('touch "$1"\n')
@@ -33,6 +33,39 @@ class ImageGuard(unittest.TestCase):
             self.assertFalse(receipt["registered"])
             self.assertEqual(receipt["exit_code"], 130)
             self.assertFalse((root / "ran").exists())
+
+    def test_cancel_during_claim_allows_the_holder_to_release_its_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = root / "git"
+            fake.write_text(
+                '#!/bin/sh\nset -eu\nmkdir "$KEYS" || exit 1\ntrap 'rmdir "$KEYS"' EXIT\n'
+                'while [ ! -e "$ADMIT" ]; do sleep 0.05; done\n'
+                'while [ "$1" != "--" ]; do shift; done; shift; "$@"\n')
+            fake.chmod(0o755)
+            script = root / "operation"
+            script.write_text('touch "$1"\n')
+            guard = Path(__file__).resolve().parents[1] / "libexec/guard-image"
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], TMPDIR=str(root),
+                       KEYS=str(root / "keys"), ADMIT=str(root / "admit"), GITHUB_ACTIONS="false")
+            command = [sys.executable, str(guard), "guard", str(script), str(root / "ran")]
+            with subprocess.Popen(command, env=env) as outer:
+                try:
+                    deadline = time.monotonic() + 5
+                    while not (root / "keys").exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue((root / "keys").exists())
+                    outer.terminate()
+                    deadline = time.monotonic() + 5
+                    while not list(root.glob("devcontainers-image-*/cancelled")) and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                finally:
+                    (root / "admit").touch()
+                self.assertEqual(outer.wait(timeout=5), 130)
+            self.assertFalse((root / "ran").exists())
+            self.assertFalse((root / "keys").exists())
+            subprocess.run(command, env=env, check=True, timeout=5)
+            self.assertTrue((root / "ran").exists())
 
     def test_worker_terminates_its_process_group_on_sigterm(self):
         with tempfile.TemporaryDirectory() as tmp:
