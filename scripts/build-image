@@ -5,29 +5,51 @@
 # refuses to start below 50 GiB free on the host or in the Docker VM (section 8). Time budget inside
 # the lease: base pull 300 s + free-space check 60 s + build 1800 s = 2160 s, below the 2400 s lease.
 set -euo pipefail
-version="${1:?usage: scripts/build-image <rust-version>}"
+version="${1:?usage: scripts/build-image <rust-version> [rust-dev|rust-dev-node]}"
+family="${2:-rust-dev}"
+case "$family" in
+  rust-dev|rust-dev-node) ;;
+  *) echo "build-image: unknown image family: $family" >&2; exit 2 ;;
+esac
 root="$(cd "$(dirname "$0")/.." && pwd)"
 base="$(awk -v v="$version" '$1 == v { print $2 }' "$root/images/rust-dev/base-digests")"
 if [[ -z "$base" ]]; then
   echo "build-image: no pinned digest for Rust $version in images/rust-dev/base-digests" >&2
   exit 2
 fi
-tag="flyingrobots/rust-dev:$version"
+if [[ "$family" == rust-dev-node ]]; then
+  base="flyingrobots/rust-dev:$version"
+  if ! docker image inspect "$base" >/dev/null 2>&1; then
+    echo "build-image: build the local parent first: scripts/build-image $version" >&2
+    exit 2
+  fi
+fi
+tag="flyingrobots/$family:$version"
+base_identity="$base"
+if [[ "$family" == rust-dev-node ]]; then
+  base_identity="$(docker image inspect -f '{{.Id}}' "$base")"
+fi
 build=(docker build
-  --file "$root/images/rust-dev/Dockerfile"
+  --file "$root/images/$family/Dockerfile"
   --build-arg "BASE_IMAGE=$base"
   --build-arg "RUST_VERSION=$version"
-  --label "org.flyingrobots.base-digest=$base"
+  --label "org.flyingrobots.base-digest=$base_identity"
   # No provenance or SBOM attestations: they carry a per-build timestamp, so an unchanged rebuild
   # would get a new image ID (issue #2 acceptance criterion: same ID on an unchanged rebuild).
   --provenance=false --sbom=false
   --tag "$tag"
-  "$root/images/rust-dev")
+  "$root/images/$family")
 timeout_s=1800
 limits=(--pids-limit 32 --memory 128m --memory-swap 128m --cpus 0.5 --ulimit nofile=256:256)
 
 # Only a docker-driver builder loads the result into the local image store under its tag (section 4).
-driver="$(docker buildx inspect | awk '$1 == "Driver:" { print $2; exit }')"
+# Consume the entire report before extracting the driver. With pipefail an early
+# awk exit can otherwise fail a healthy builder while it still writes its nodes.
+if ! builder_report="$(docker buildx inspect)"; then
+  echo "build-image: docker buildx inspect failed" >&2
+  exit 4
+fi
+driver="$(awk '$1 == "Driver:" { print $2; exit }' <<<"$builder_report")"
 if [[ "$driver" != "docker" ]]; then
   echo "build-image: the selected buildx builder uses driver '${driver:-unknown}'; select a docker-driver builder first" >&2
   exit 4

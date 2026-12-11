@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Run inside devrun's network-enabled command phase with a fresh scratch volume.
+set -euo pipefail
+test "$(id -u)" = 10001
+test "$(node --version)" = v24.24.0
+test "$(pnpm --version)" = 10.30.0
+test "$(playwright-core --version)" = 'Version 1.65.1'
+test "$PLAYWRIGHT_BROWSERS_PATH" = /scratch/ms-playwright
+mountpoint -q /scratch
+test ! -e "$PLAYWRIGHT_BROWSERS_PATH"
+playwright-core install chromium firefox webkit
+snapshot() {
+  find "$PLAYWRIGHT_BROWSERS_PATH" -name .links -prune -o -type f -printf '%i %T@ %s %p\n' | LC_ALL=C sort | sha256sum
+}
+before="$(snapshot)"
+# An offline repeat must succeed and preserve every file in the installed browser trees.
+HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 \
+  NO_PROXY='' PLAYWRIGHT_DOWNLOAD_HOST=http://127.0.0.1:1 playwright-core install chromium firefox webkit
+test "$(snapshot)" = "$before"
+node --input-type=module <<'JS'
+import { chromium, firefox, webkit } from '/usr/local/lib/node_modules/playwright-core/index.mjs';
+for (const browserType of [chromium, firefox, webkit]) {
+  const browser = await browserType.launch();
+  try {
+    const page = await browser.newPage();
+    await page.setContent('<title>browser gate</title>');
+    if (await page.title() !== 'browser gate') throw Error(browserType.name());
+    console.log(browserType.name(), browser.version());
+  } finally {
+    await browser.close();
+  }
+}
+JS
