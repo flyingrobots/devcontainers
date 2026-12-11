@@ -43,7 +43,13 @@ timeout_s=1800
 limits=(--pids-limit 32 --memory 128m --memory-swap 128m --cpus 0.5 --ulimit nofile=256:256)
 
 # Only a docker-driver builder loads the result into the local image store under its tag (section 4).
-driver="$(docker buildx inspect | awk '$1 == "Driver:" { print $2; exit }')"
+# Consume the entire report before extracting the driver. With pipefail an early
+# awk exit can otherwise fail a healthy builder while it still writes its nodes.
+if ! builder_report="$(docker buildx inspect)"; then
+  echo "build-image: docker buildx inspect failed" >&2
+  exit 4
+fi
+driver="$(awk '$1 == "Driver:" { print $2; exit }' <<<"$builder_report")"
 if [[ "$driver" != "docker" ]]; then
   echo "build-image: the selected buildx builder uses driver '${driver:-unknown}'; select a docker-driver builder first" >&2
   exit 4
