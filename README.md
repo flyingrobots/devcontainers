@@ -57,8 +57,9 @@ bin/devrun ninelives ~/git/ninelives --worktree --export report.txt --export-pat
   throwaway repository), into a fresh folder outside every repository
   (`--out DIR`, or a new temporary folder).
 - `--timeout` (default 1800 s) bounds each phase's command.
-- Not yet: the Docker litter audit, run receipts, free-space and volume budget
-  checks (flyingrobots/devcontainers#5).
+- Each run reserves `devrun-receipt.json` in the export folder. It records the sanitized source,
+  immutable image ID, command and exit status, guards, storage measurements and post-cleanup audit.
+  See [disk budgets and receipts](docs/hygiene.md#8-budgets-and-free-space).
 
 ### Concurrent runs
 
