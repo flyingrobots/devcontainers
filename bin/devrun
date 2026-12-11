@@ -22,6 +22,7 @@ import argparse
 import datetime
 import fcntl
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -31,6 +32,7 @@ import shlex
 import shutil
 import signal
 import stat
+import socket
 import subprocess
 import sys
 import tarfile
@@ -924,6 +926,9 @@ class Docker:
         # Locks (a run slot, the exclusive gate, the fetch or pinned-build lock) that must stay held
         # until the running container is confirmed stopped or removed (docs/hygiene.md section 10).
         self.holds: List[Admission] = []
+        self.observe_attachments = False
+        self.attachments = set()
+        self.attachment_errors = []
 
     def labels(self, role: str, extra: Optional[Dict[str, str]] = None) -> List[str]:
         return label_args(resource_labels(self.project, role, self.run_id, extra))
@@ -1062,6 +1067,13 @@ class Docker:
                 return  # cannot tell; keep the holds, and cleanup reports the run as not clean
             self.state = "created" if self.name in listed else "absent"
         if self.state == "created":
+            if self.observe_attachments:
+                try:
+                    item = json_loads(docker_text("container", "inspect", self.name))[0]
+                    self.attachments.update(("volume", m["Name"]) for m in item.get("Mounts") or [] if m["Type"] == "volume")
+                    self.attachments.update(("network", n) for n in (item.get("NetworkSettings") or {}).get("Networks") or {})
+                except (DevrunError, OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+                    self.attachment_errors.append(f"inspect attachments of {self.name}: {exc}")
             p = run(["docker", "rm", "-f", self.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if p.returncode == 0:
                 self.state = "absent"
@@ -1224,7 +1236,7 @@ def _inspect(kind: List[str], names: List[str], listing: Callable[[], Set[str]])
     """
     if not names:
         return []
-    p = run(["docker", *kind, "inspect", *names], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = run(["docker", *kind, "inspect", *names], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     what = f"docker {' '.join(kind)} inspect"
     err = p.stderr.decode(errors="replace").strip()
     try:
@@ -1233,7 +1245,7 @@ def _inspect(kind: List[str], names: List[str], listing: Callable[[], Set[str]])
         raise DevrunError(f"{what} printed something that is not JSON: {err}")
     if not isinstance(found, list):
         raise DevrunError(f"{what} printed something that is not a list: {err}")
-    key = "Id" if kind == ["container"] else "Name"
+    key = "Name" if kind == ["volume"] else "Id"
     printed = {d.get(key) for d in found if isinstance(d, dict)}
     missing = [n for n in names if n not in printed]
     if p.returncode != 0 or missing:
@@ -1243,6 +1255,55 @@ def _inspect(kind: List[str], names: List[str], listing: Callable[[], Set[str]])
         if still:
             raise DevrunError(f"{what} failed for {', '.join(sorted(still))}, which still exist: {err}")
     return found
+
+
+def run_inventory() -> dict:
+    """Snapshot by immutable identity where Docker supplies one; keep names and labels."""
+    inventory = {}
+    for kind, arguments in (("container", ["ps", "-aq", "--no-trunc"]),
+                            ("volume", ["volume", "ls", "-q"]),
+                            ("network", ["network", "ls", "-q", "--no-trunc"]),
+                            ("image", ["image", "ls", "-aq", "--no-trunc"])):
+        def listed():
+            return set(docker_text(*arguments).split())
+
+        for item in _inspect([kind], sorted(listed()), listed):
+            labels = (item.get("Config") or {}).get("Labels") if kind in ("container", "image") else item.get("Labels")
+            name = (item.get("Name") or "").lstrip("/")
+            if kind == "image":
+                name = ",".join(item.get("RepoTags") or [])
+            key = item.get("Id") or name
+            inventory[kind, key] = {"name": name, "labels": labels or {}}
+    return inventory
+
+
+def audit_litter(before: dict, after: dict, docker: Docker) -> list:
+    errors = []
+    for (kind, key), item in after.items():
+        name, labels = item["name"], item["labels"]
+        owner, role, run_id = labels.get(OWNER_LABEL), labels.get(ROLE_LABEL), labels.get(RUN_ID_LABEL)
+        if kind == "container" and name == docker.name:
+            errors.append(f"container {name}")
+            continue
+        if (kind, key) in before and before[kind, key] == item:
+            continue
+        this_name = name in docker.names.values()
+        attached = (kind, name) in docker.attachments or (kind, key) in docker.attachments
+        if owner != docker.project and not this_name and not attached and run_id != docker.run_id:
+            continue
+        if owner == docker.project and run_id and run_id != docker.run_id and not this_name:
+            if RUN_ID_RE.fullmatch(run_id) and name in run_resource_names(owner, run_id).values():
+                continue
+        if kind == "volume" and owner == docker.project and not run_id:
+            if role in ("cargo-registry", "cargo-git") and name == f"{owner}-{role}":
+                continue
+            path, source = labels.get(SOURCE_PATH_LABEL), labels.get(SOURCE_KEY_LABEL)
+            if role in TARGET_ROLES and path and source == source_key(path) and name == target_volume_name(owner, source, role):
+                continue
+        if kind == "image" and owner == "devcontainers" and role == "base-image" and name.startswith("flyingrobots/"):
+            continue
+        errors.append(f"{kind} {name or key}")
+    return sorted(errors + docker.attachment_errors)
 
 
 def docker_inventory(project: str) -> tuple:
@@ -1411,16 +1472,154 @@ def copy_in(docker: "Docker", target_volume: str, tar_path: Path, dest: str, env
     docker.remove()
 
 
+def hosted_ci() -> bool:
+    return (sys.platform == "linux" and os.environ.get("CI") == "true"
+            and os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and not Path(os.environ.get("GIT_LOCKS_STORE", LOCK_STORE)).exists())
+
+
 def main_inner(ns: argparse.Namespace) -> int:
+    out = fresh_out_dir(ns.out)
+    run_id = new_run_id()
+    receipt = {
+        "run_id": run_id, "project": ns.project, "image": ns.image or f"flyingrobots/rust-dev:{ns.rust}",
+        "image_digest": None, "copy_mode": "history" if ns.history else "commit" if ns.commit else "worktree",
+        "source_sha": None, "tar_sha256": None, "command": ns.command,
+        "network": {"fetch": bool(ns.fetch), "command": "bridge" if ns.network else "none"},
+        "limits": {"cpus": ns.cpus, "memory": ns.memory, "timeout_seconds": ns.timeout, "pids": 4096},
+        "exit_code": 2, "command_exit_code": None, "duration_seconds": None, "audit": "not_started",
+        "volume_sizes": {}, "guards": {"coordinated": not hosted_ci()},
+    }
+    started = time.monotonic()
+    path = out / "devrun-receipt.json"
+    # Reserve this name before copying exports. Export extraction requires an exclusive create.
+    with path.open("x") as stream:
+        json.dump(receipt, stream)
+    print(f"devrun: receipt {path}", file=sys.stderr)
+    try:
+        status = execute_run(ns, out, receipt)
+        receipt["exit_code"] = status
+        return status
+    except (OSError, subprocess.SubprocessError, DevrunError) as exc:
+        receipt["error"] = str(exc)
+        raise DevrunError(str(exc)) from exc
+    finally:
+        receipt["duration_seconds"] = time.monotonic() - started
+        with tempfile.NamedTemporaryFile("w", dir=out, delete=False) as stream:
+            json.dump(receipt, stream, indent=2)
+            stream.write("\n")
+        os.replace(stream.name, path)
+
+
+TARGET_BUDGET = 20 * 1024 ** 3
+SCRATCH_BUDGET = 4 * 1024 ** 3
+LOG_BUDGET = 128 * 1024 ** 2
+MIN_FREE_BYTES = 50 * 1024 ** 3
+
+
+def docker_text(*args: str) -> str:
+    p = run(["docker", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    if p.returncode != 0:
+        raise DevrunError(f"docker {args[0]} failed: {p.stderr.decode(errors='replace').strip()}")
+    return p.stdout.decode().strip()
+
+
+def preflight_space(out: Path, work: Path, receipt: dict) -> None:
+    """Read the Docker filesystem without starting a diagnostic container."""
+    free = receipt["free_bytes"] = {"host": min(shutil.disk_usage(out).free, shutil.disk_usage(work).free), "docker": None}
+    if free["host"] < MIN_FREE_BYTES:
+        raise DevrunError("less than 50 GiB free on the host")
+    endpoint = os.environ.get("DOCKER_HOST") if not os.environ.get("DOCKER_CONTEXT") else None
+    if not endpoint:
+        endpoint = docker_text("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    if not endpoint.startswith("unix://"):
+        raise DevrunError("cannot verify the filesystem of a remote Docker daemon")
+    socket = Path(endpoint.removeprefix("unix://")).resolve()
+    receipt["docker_socket"] = str(socket)
+    info = json_loads(docker_text("info", "--format", "{{json .}}"))
+    if sys.platform == "linux":
+        root = Path(info["DockerRootDir"])
+    elif sys.platform == "darwin" and socket == (Path.home() / ".orbstack/run/docker.sock").resolve():
+        root = Path.home() / "OrbStack/docker/volumes"
+        if not os.path.ismount(root.parents[1]):
+            raise DevrunError("OrbStack Docker filesystem is not mounted")
+    else:
+        raise DevrunError("cannot verify the Docker VM filesystem for this endpoint")
+    free["docker"] = shutil.disk_usage(root).free
+    if free["docker"] < MIN_FREE_BYTES:
+        raise DevrunError("less than 50 GiB free on the Docker filesystem")
+
+
+def engine_storage(endpoint: str) -> dict:
+    """Read exact byte counts from the local engine; CLI tables round these counts."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(90)
+        connection.connect(endpoint)
+        connection.sendall(b"GET /system/df?type=volume&type=build-cache HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+        with http.client.HTTPResponse(connection) as response:
+            response.begin()
+            if response.status != 200:
+                raise DevrunError(f"Docker storage accounting returned HTTP {response.status}")
+            return json.load(response)
+
+
+def check_budgets(docker: Docker, target: str, receipt: dict) -> None:
+    # Only this run's already-created scratch and target are mounted. Query the engine for the
+    # other targets, so a concurrently removed evidence volume can never be re-created by name.
+    args = ["docker", "create", "--name", docker.name, *docker.labels("dev-run", {PHASE_LABEL: "measure", TIMEOUT_LABEL: "120"}),
+            "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--user", f"{UID}:{GID}", "--pids-limit", "32", "--cpus", "0.5", "--memory", "128m", "--memory-swap", "128m",
+            "--mount", f"type=volume,src={target},dst=/target,readonly,volume-nocopy",
+            "--mount", f"type=volume,src={docker.names['scratch']},dst=/scratch,readonly,volume-nocopy",
+            "--entrypoint", "sh", docker.image, "-ec",
+            'du -skx /target /scratch; if test -d /scratch/logs; then du -skx /scratch/logs; else echo "0 /scratch/logs"; fi']
+    docker.state = "uncertain"
+    p = run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if p.returncode:
+        raise DevrunError(f"could not create measuring container: {p.stderr.decode(errors='replace')}")
+    docker.state = "created"
+    p = run(["docker", "start", "-a", docker.name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    if p.returncode:
+        raise DevrunError(f"volume measurement failed: {p.stderr.decode(errors='replace')}")
+    measured = {}
+    for line in p.stdout.decode().splitlines():
+        size, path = line.split()
+        measured[path] = int(size) * 1024
+    if set(measured) != {"/target", "/scratch", "/scratch/logs"} or min(measured.values()) < 0:
+        raise DevrunError("invalid Docker volume measurement")
+    usage = engine_storage(receipt["docker_socket"])
+    targets = {target: measured["/target"]}
+    if not all(isinstance(usage.get(key), list) for key in ("Volumes", "BuildCache")):
+        raise DevrunError("Docker storage accounting omitted volumes or builder cache")
+    for v in usage["Volumes"]:
+        labels = v.get("Labels") or {}
+        if v["Name"] != target and labels.get(OWNER_LABEL) == docker.project and labels.get(ROLE_LABEL) in (*TARGET_ROLES, "target-evidence"):
+            size = (v.get("UsageData") or {}).get("Size", -1)
+            if size < 0:
+                raise DevrunError(f"no size available for target {v['Name']}")
+            targets[v["Name"]] = size
+    sizes = [record["Size"] for record in usage["BuildCache"]]
+    if any(type(size) is not int or size < 0 for size in sizes):
+        raise DevrunError("Docker reported an invalid builder cache size")
+    builder = sum(sizes)
+    receipt["volume_sizes"] = {"targets": targets, "scratch": measured["/scratch"], "logs": measured["/scratch/logs"],
+                               "builder_cache": builder}
+    for name, actual, budget in (("targets and builder cache", sum(targets.values()) + builder, TARGET_BUDGET),
+                                 ("scratch", measured["/scratch"], SCRATCH_BUDGET),
+                                 ("logs", measured["/scratch/logs"], LOG_BUDGET)):
+        if actual > budget:
+            raise DevrunError(f"{name}: {actual} bytes exceeds budget {budget}")
+
+
+def execute_run(ns: argparse.Namespace, out: Path, receipt: dict) -> int:
     repo = Path(ns.repo).resolve()
     top = Path(os.path.realpath(git(repo, "rev-parse", "--show-toplevel")))
     key = source_key(str(top))
-    out = fresh_out_dir(ns.out)
-    image = ns.image or f"flyingrobots/rust-dev:{ns.rust}"
-    run_id = new_run_id()
+    image = receipt["image"]
+    run_id = receipt["run_id"]
     docker = Docker(ns.project, run_id, image, ns.cpus, ns.memory)
     # CI machines run one job at a time and have no lock store: no slots and no registration there.
-    coordinated = os.environ.get("CI") != "true"
+    coordinated = not hosted_ci()
     directory = state_dir()
     gate = Gate(directory, ns.max_runs, survivors=Survivors(directory))
     admission_mode = "exclusive" if ns.exclusive else "ordinary"
@@ -1440,10 +1639,25 @@ def main_inner(ns: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     clean = False
+    target_volume = None
+    before = None
+    build_lock = Admission([])
     no_hold = Admission([])
     try:
         if coordinated:
-            lease.claim(gate.waiter("host/docker/ in the lock store (daemon maintenance?)", ns.wait, poll=2.0))
+            receipt["guards"]["registered"] = lease.claim(gate.waiter("host/docker/ in the lock store (daemon maintenance?)", ns.wait, poll=2.0))
+        before = run_inventory()
+        docker.observe_attachments = True
+        receipt["audit"] = "started"
+        try:
+            preflight_space(out, work, receipt)
+        except (OSError, ValueError, subprocess.SubprocessError, DevrunError) as exc:
+            receipt["guard_error"] = str(exc)
+            raise
+        metadata = json_loads(docker_text("image", "inspect", "--format", "{{json .}}", image))
+        if metadata["Config"].get("Volumes"):
+            raise DevrunError(f"image {image} declares an anonymous volume")
+        receipt["image_digest"] = docker.image = metadata["Id"]
         if ns.history:
             facts = build_history(top, ns.history, work)
             tar_path, mode = work / "history.tar", "history"
@@ -1451,6 +1665,7 @@ def main_inner(ns: argparse.Namespace) -> int:
             mode = "commit" if ns.commit else "worktree"
             tar_path = work / "source.tar"
             facts = build_source_tar(top, mode, ns.commit, tar_path)
+        receipt.update(source_sha=facts.get("sha"), tar_sha256=facts["tar_sha256"])
         print(f"devrun: source {mode} {facts.get('sha') or '(unpinned worktree)'} {facts['tar_sha256']}", file=sys.stderr)
         if docker.exists():
             raise DevrunError(f"refused: container {docker.name} already exists (run id collision, or litter)")
@@ -1503,15 +1718,15 @@ def main_inner(ns: argparse.Namespace) -> int:
         # know that its surviving command had the machine to itself.
         docker.create(cmd, ns.network, target_volume, env, timeout=ns.timeout, admission=admission_mode)
         # The pinned-target lock comes first and admission second: a run never holds a slot or the
-        # exclusive gate while it waits for another run of its worktree. Both stay held until the
-        # container is confirmed stopped or removed (Docker.start, Docker.remove).
+        # exclusive gate while it waits for another run of its worktree. Admission ends when the command stops.
+        # The pinned target stays locked through the measurement below.
         build_lock = (gate.hold(f"pinned-{ns.project}-{key}.lock",
                                 "the pinned build target of this worktree (another --commit or --history run of it is running)",
                                 ns.wait, blocking=lambda s: target_volume in s["mounts"] and counts_as_command(s))
                       if coordinated and pinned else no_hold)
-        docker.holds.append(build_lock)
         admission = gate.admit(ns.exclusive, ns.wait) if coordinated else no_hold
         status = docker.start(ns.timeout, [admission])
+        receipt["command_exit_code"] = status
         exported: List[str] = []
         for path in ns.export:
             exported += docker.export(path, out)
@@ -1522,22 +1737,47 @@ def main_inner(ns: argparse.Namespace) -> int:
             raise DevrunError(f"container {docker.name} still exists after removal")
         print(f"devrun: exit {status}; exports in {out}: {', '.join(exported) or 'none'}", file=sys.stderr)
         return status
+    except (OSError, subprocess.SubprocessError, DevrunError) as exc:
+        receipt["operation_error"] = str(exc)
+        raise
     finally:
         # A signal that arrives now must not cut the cleanup short either.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        findings = [receipt["guard_error"]] if "guard_error" in receipt else []
+        docker.remove()
+        if target_volume and docker.names["scratch"] in docker.volumes and docker.names["scratch"] not in docker.unconfirmed:
+            try:
+                if docker.state != "absent":
+                    raise DevrunError("command container removal unconfirmed; volumes unmeasured")
+                check_budgets(docker, target_volume, receipt)
+            except Exception as exc:
+                # Storage diagnostics must never bypass owned-container cleanup or lease release.
+                findings.append(f"storage budget: {exc}")
         clean = docker.cleanup()
+        if before is not None:
+            try:
+                findings.extend(audit_litter(before, run_inventory(), docker))
+            except (OSError, subprocess.SubprocessError, ValueError, DevrunError) as exc:
+                findings.append(f"inventory failed: {exc}")
+            if not clean:
+                findings.append(f"cleanup failed for {docker.name}")
+            receipt["audit"] = "failed" if findings else "clean"
+            receipt["audit_findings"] = findings
         lease.release()
         record.finish(clean)
         # Locks still held here belong to a container that cleanup could not confirm gone. They
         # are released only after the record is unlocked, which marks the run dead, so that other
         # runs count the container as a survivor from the moment the locks are free.
         docker.release_holds()
+        build_lock.release()
         if not clean:
             print(f"devrun: run {run_id} left resources behind; remove them with: devrun --gc {ns.project}", file=sys.stderr)
         for p in work.glob("*"):
             p.unlink()
         work.rmdir()
+        if findings:
+            raise DevrunError("resource audit: " + ", ".join(findings))
 
 
 def main(argv: List[str]) -> int:

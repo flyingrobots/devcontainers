@@ -5,12 +5,9 @@ is hostile. The host, its git repositories, its credentials, and other projects'
 Docker resources must stay unreachable and unchanged. The runner (`bin/devrun`)
 enforces every rule here; a rule that only lives in this file is not enforced.
 
-**Status:** `bin/devrun` enforces the rules about runs (copy-in, network
-phases, run-phase mounts, prep, outputs, names, concurrency). The litter audit,
-the receipts, and the budget checks (sections 8 and 9) are not implemented yet
-(flyingrobots/devcontainers#5): until they are, those sections are a
-specification. `scripts/build-image` and `tests/smoke-image` enforce the rules
-that apply to an image build and a smoke test.
+The runner enforces copy-in, network phases, mounts, outputs, resource names, concurrency,
+the post-run inventory and storage budgets. Each run records the result in its export directory.
+`scripts/build-image` and `tests/smoke-image` apply the image-specific guards.
 
 ## 1. Source isolation
 
@@ -135,7 +132,7 @@ symlinks resolved), so each git worktree has its own key.
 | Base image | `flyingrobots/rust-dev:<rust-version>` | `base-image` | Until a new toolchain replaces it |
 | Browser development image | `flyingrobots/rust-dev-node:<rust-version>`, built from the local Rust base | `browser-image` | Until its toolchain is replaced; browser downloads live in per-run scratch |
 | Upstream base, the build input | `rust@sha256:<digest>` from `images/rust-dev/base-digests`, pulled by digest. It carries only upstream labels. Keep it while its digest line exists; after removing the line, remove it with `docker image rm`. | none (upstream image) | As left |
-| Run container | `<project>-dev-run-<run-id>`, also labelled with the run id, `org.flyingrobots.phase=<prep\|copy\|fetch\|command>`, `org.flyingrobots.timeout=<seconds>`, and on the command container `org.flyingrobots.admission=<ordinary\|exclusive>` (section 10 uses them when its runner has died) | `dev-run` | One run; removed by the run |
+| Run container | `<project>-dev-run-<run-id>`, also labelled with the run id, `org.flyingrobots.phase=<prep\|copy\|fetch\|command\|measure>`, `org.flyingrobots.timeout=<seconds>`, and on the command container `org.flyingrobots.admission=<ordinary\|exclusive>` (section 10 uses them when its runner has died) | `dev-run` | One run; removed by the run |
 | Cargo registry cache, at `/usr/local/cargo/registry` | `<project>-cargo-registry` (per project: no cross-project cache poisoning) | `cargo-registry` | Kept |
 | Cargo git cache, at `/usr/local/cargo/git` | `<project>-cargo-git` | `cargo-git` | Kept |
 | Build output, `--worktree` runs | `<project>-target-<source-key>`, also labelled `org.flyingrobots.source-path=<real path>` and `org.flyingrobots.source-key=<source-key>` (one per worktree) | `target` | Kept; `devrun --gc` removes it once the worktree path no longer exists |
@@ -154,7 +151,7 @@ symlinks resolved), so each git worktree has its own key.
 - **What a pinned run guarantees about its build.** A `--commit` or `--history`
   run without `--evidence` builds into its worktree's pinned target, which
   `--worktree` runs never use. It takes that target's lock (section 10) before its
-  command container starts and keeps it until the container has stopped. Inside
+  command container starts and keeps it through the post-command target measurement. Inside
   the container the copy gets the current time (`--commit`) or is checked out
   then (`--history`), so every source file is newer than any build output already
   in the target: cargo rebuilds the workspace's own crates from this run's copy
@@ -163,7 +160,7 @@ symlinks resolved), so each git worktree has its own key.
   time refresh and the end of the command, so the result does not depend on what
   else runs. Limits: the command itself can still change the copy before it
   builds, a build script can leave files in the target that a later pinned run
-  reads (the target is still not evidence), and with `CI=true` there is no lock,
+  reads (the target is still not evidence), and on a single-use GitHub-hosted Linux runner there is no lock,
   which is safe only because a CI machine runs one job. The cost is a second
   target per worktree that runs both modes, and pinned runs of one worktree run
   their command phases one at a time; runs from different worktrees, and
@@ -246,13 +243,17 @@ project share only these, and each sharing has a reason:
   targets of the runs in progress. Each target can
   reach the size of a full debug build of the workspace, so a handful of
   worktrees, or a few concurrent evidence runs, can exceed 20 GiB, which a
-  single per-project target could not. Until the measurement exists, remove the
-  targets of deleted worktrees with `devrun --gc <project>` and keep the number
-  of worktrees that build in mind.
+  single per-project target could not. The receipt records each target separately. The engine-wide builder cache also counts against
+  the build-output budget because its records carry no project label.
 - The runner measures the volumes after each run and fails above a budget.
-  Named volumes do not enforce size, so the measurement is the guard.
+  The measuring container mounts the current target and scratch read-only and uses no network.
+  Store run logs under `/scratch/logs`. Other targets and builder cache are measured in bytes by
+  the engine. Named volumes do not enforce size, so these checks apply after the command.
 - The run does not start when the host or the Docker VM has less than 50 GiB
   free.
+
+  On local Linux the runner reads the engine data root. On macOS OrbStack it reads the
+  mounted VM filesystem. An inaccessible engine filesystem is a typed run refusal.
 
 ## 9. Audit and receipts
 
@@ -262,7 +263,9 @@ project share only these, and each sharing has a reason:
   runs of the same project create resources while the audit runs, so the audit
   must attribute each new resource by its run id label, not by its project
   alone.
-- Every run writes a receipt: image digest, copy mode, source SHA, tarball
+- New resource ownership is established by labels, a reserved run name, or an attachment on
+  the owned container. An unattributed resource from another workload is outside the audit.
+- Every run records its result in `devrun-receipt.json` in the export directory: image digest, copy mode, source SHA, tarball
   SHA-256, command, network mode, limits, exit code, duration, audit result, and
   volume sizes.
 
@@ -385,7 +388,7 @@ to themselves.
   are active. A refusal (the key is covered by such a claim) makes the run wait.
   A missing `git-locks`, a broken store, or a failed call prints one line and
   the run goes on unregistered.
-- **CI.** With `CI=true` (a single-use CI machine) there are no slots, no
+- **CI.** On a single-use GitHub-hosted Linux runner there are no slots, no
   exclusive gate, no fetch lock, and no registration. The liveness file is still
   written, so `--gc` works there too.
 - `scripts/build-image` and `tests/smoke-image` still claim `host/heavy-work`

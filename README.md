@@ -78,8 +78,9 @@ bin/devrun ninelives ~/git/ninelives --worktree --export report.txt --export-pat
   throwaway repository), into a fresh folder outside every repository
   (`--out DIR`, or a new temporary folder).
 - `--timeout` (default 1800 s) bounds each phase's command.
-- Not yet: the Docker litter audit, run receipts, free-space and volume budget
-  checks (flyingrobots/devcontainers#5).
+- Each run reserves `devrun-receipt.json` in the export folder. It records the sanitized source,
+  immutable image ID, command and exit status, guards, storage measurements and post-cleanup audit.
+  See [disk budgets and receipts](docs/hygiene.md#8-budgets-and-free-space).
 
 ### Concurrent runs
 
@@ -105,7 +106,7 @@ Runs do not wait for each other unless the machine is full. The rules are in
   the read-only root).
 - `--commit` and `--history` runs of one worktree take turns on that worktree's
   pinned build target (below).
-- With `CI=true` none of this coordination applies; CI machines run one job.
+- Single-use GitHub-hosted Linux jobs run without workstation coordination. A self-hosted runner retains the locks.
 - Runs register `host/docker/<project>-dev-run-<id>/` in the workstation
   git-locks store for visibility; without git-locks they run unregistered.
 

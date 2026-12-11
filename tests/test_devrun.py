@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader("devrun", str(ROOT / "bin" / "devrun"))
@@ -924,6 +925,7 @@ class FakeDaemon:
     CompletedProcess to use instead of the daemon's own answer."""
 
     def __init__(self):
+        self.networks = {}
         self.volumes = {}      # name -> labels
         self.containers = {}   # name -> {"id", "labels", "running", "mounts", "started"}
         self.hooks = {}
@@ -989,6 +991,18 @@ class FakeDaemon:
 
     def act(self, cmd):
         args = cmd[1:]
+        if args[:2] == ["image", "ls"]:
+            return _done(cmd, 0, b"")
+        if args[:2] == ["network", "ls"]:
+            return _done(cmd, 0, "\n".join(self.networks).encode())
+        if args[:2] == ["network", "inspect"]:
+            return _done(cmd, 0, json.dumps([self.networks[key] for key in args[2:]]).encode())
+        if args[:2] == ["image", "inspect"]:
+            return _done(cmd, 0, b'{"Config": {}, "Id": "sha256:abc"}')
+        if args[:2] == ["context", "inspect"]:
+            return _done(cmd, 0, b"unix:///var/run/docker.sock")
+        if args[0] == "info" and "{{json .}}" in args:
+            return _done(cmd, 0, b'{"DockerRootDir": "/var/lib/docker"}')
         if args[:2] == ["volume", "inspect"]:
             if "--format" in args:
                 labels = self.volumes.get(args[2])
@@ -1046,6 +1060,8 @@ class FakeDaemon:
             if name is None:
                 return _done(cmd, 1, b"", b"No such container")
             self.containers[name]["running"] = False
+            if self.containers[name]["labels"].get(devrun.PHASE_LABEL) == "measure":
+                return _done(cmd, 0, b"10 /target\n6 /scratch\n1 /scratch/logs\n")
             return _done(cmd, 0)
         if args[0] in ("kill", "stop"):
             name = self.by_ref(args[-1])
@@ -1464,12 +1480,81 @@ class RunUnderSignal(StateDirEnv):
         subprocess.run(git + ["commit", "-qm", "x"], check=True)
         self.key = devrun.source_key(os.path.realpath(str(self.repo)))
         self.out = pathlib.Path(self.tmp.name) / "out"
+        patches = [mock.patch.object(devrun.shutil, "disk_usage", return_value=mock.Mock(free=devrun.MIN_FREE_BYTES)),
+                   mock.patch.object(devrun, "engine_storage", return_value={"Volumes": [], "BuildCache": []}),
+                   mock.patch.object(devrun.sys, "platform", "linux")]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def main(self, *mode):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             code = devrun.main(["geordi", str(self.repo), *mode, "--max-runs", "1", "--wait", "0",
                                 "--out", str(self.out), "--", "true"])
         return code, err.getvalue()
+
+    def test_unexpected_owned_resources_are_reported_without_touching_foreign_resources(self):
+        def inject(cmd):
+            if not self.is_command(cmd):
+                return
+            labels = self.daemon.containers[self.daemon.by_ref(cmd[-1])]["labels"]
+            self.daemon.volumes["a" * 64] = {}
+            self.daemon.containers[self.daemon.by_ref(cmd[-1])]["mounts"].append("a" * 64)
+            self.daemon.networks["network-id"] = {"Id": "network-id", "Name": "", "Labels": dict(labels)}
+            self.daemon.add_container("abandoned", labels, running=False)
+            self.daemon.volumes["foreign-volume"] = {}
+        self.daemon.hooks["docker", "start"] = inject
+        code, error = self.main("--worktree")
+        receipt = json.loads((self.out / "devrun-receipt.json").read_text())
+        self.assertEqual((code, receipt["audit"], receipt["exit_code"]), (2, "failed", 2))
+        for text in ["volume " + "a" * 64, "network network-id", "container abandoned"]:
+            self.assertIn(text, error)
+        self.assertNotIn("foreign-volume", error)
+        self.assertIn("foreign-volume", self.daemon.volumes)
+
+    def test_low_space_refuses_before_container_creation_and_writes_a_receipt(self):
+        with mock.patch.object(devrun.shutil, "disk_usage", side_effect=[mock.Mock(free=devrun.MIN_FREE_BYTES), mock.Mock(free=devrun.MIN_FREE_BYTES), mock.Mock(free=1)]):
+            code, error = self.main("--worktree")
+        self.assertEqual(code, 2)
+        self.assertIn("less than 50 GiB", error)
+        self.assertFalse(any(cmd[1] in ("create", "start") for cmd in self.daemon.calls))
+        receipt = json.loads((self.out / "devrun-receipt.json").read_text())
+        self.assertEqual(receipt["audit"], "failed")
+        self.assertEqual(receipt["free_bytes"]["docker"], 1)
+        self.assertEqual(receipt["exit_code"], code)
+
+    def test_missing_builder_measurement_fails_closed(self):
+        with mock.patch.object(devrun, "engine_storage", return_value={"Volumes": [], "BuildCache": None}):
+            code, error = self.main("--worktree")
+        self.assertEqual(code, 2)
+        self.assertIn("omitted volumes or builder cache", error)
+        receipt = json.loads((self.out / "devrun-receipt.json").read_text())
+        self.assertEqual(receipt["audit"], "failed")
+
+    def test_truncated_storage_response_preserves_cleanup_and_receipt(self):
+        with mock.patch.object(devrun, "engine_storage", side_effect=devrun.http.client.IncompleteRead(b"")):
+            code, _ = self.main("--worktree")
+        receipt = json.loads((self.out / "devrun-receipt.json").read_text())
+        self.assertEqual((code, receipt["audit"]), (2, "failed"))
+        self.assertEqual(self.daemon.containers, {})
+        self.assertFalse(any(devrun.RUN_ID_LABEL in labels for labels in self.daemon.volumes.values()))
+
+    def test_low_temporary_filesystem_refuses_even_with_a_spacious_export_disk(self):
+        with mock.patch.object(devrun.shutil, "disk_usage", side_effect=[mock.Mock(free=devrun.MIN_FREE_BYTES), mock.Mock(free=1)]):
+            code, error = self.main("--worktree")
+        self.assertEqual(code, 2)
+        self.assertIn("less than 50 GiB free on the host", error)
+        self.assertFalse(any(cmd[1] in ("create", "start") for cmd in self.daemon.calls))
+
+    def test_target_budget_failure_records_measurements_and_command_exit(self):
+        with mock.patch.object(devrun, "TARGET_BUDGET", 100):
+            code, error = self.main("--worktree")
+        self.assertEqual(code, 2)
+        self.assertIn("exceeds budget", error)
+        receipt = json.loads((self.out / "devrun-receipt.json").read_text())
+        self.assertEqual(receipt["command_exit_code"], 0)
+        self.assertEqual(receipt["exit_code"], code)
+        self.assertEqual(receipt["volume_sizes"]["scratch"], 6144)
 
     def is_command(self, cmd):
         name = self.daemon.by_ref(cmd[-1])
@@ -1519,8 +1604,21 @@ class RunUnderSignal(StateDirEnv):
         for mode in (["--worktree", "--exclusive"], ["--worktree"]):
             code, err = self.main(*mode)
             self.assertEqual(code, 0, err)
+            (self.out / "devrun-receipt.json").unlink()
             self.out.rmdir()
         self.assertEqual(seen, [("exclusive", "exclusive"), ("ordinary", "ordinary")])
+
+    def test_pinned_target_lock_spans_the_measurement(self):
+        held = []
+        def measuring(cmd):
+            container = self.daemon.containers[self.daemon.by_ref(cmd[-1])]
+            if container["labels"].get(devrun.PHASE_LABEL) == "measure":
+                held.append(not self.lock_free(f"pinned-geordi-{self.key}.lock"))
+        self.daemon.hooks["docker", "start"] = measuring
+        code, err = self.main("--commit", "HEAD")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(held, [True])
+        self.assertTrue(self.lock_free(f"pinned-geordi-{self.key}.lock"))
 
     def test_a_pinned_run_holds_its_targets_lock_while_the_command_runs_and_a_worktree_run_does_not(self):
         lock = f"pinned-geordi-{self.key}.lock"
@@ -1535,6 +1633,7 @@ class RunUnderSignal(StateDirEnv):
         for mode in (["--commit", "HEAD"], ["--worktree"]):
             code, err = self.main(*mode)
             self.assertEqual(code, 0, err)
+            (self.out / "devrun-receipt.json").unlink()
             self.out.rmdir()
         self.assertEqual(held, [True, False])
         self.assertIn(f"geordi-target-pinned-{self.key}", mounts[0])
