@@ -39,7 +39,7 @@ class ImageGuard(unittest.TestCase):
             root = Path(tmp)
             fake = root / "git"
             fake.write_text(
-                '#!/bin/sh\nset -eu\nmkdir "$KEYS" || exit 1\ntrap 'rmdir "$KEYS"' EXIT\n'
+                '#!/bin/sh\nset -eu\nmkdir "$KEYS" || exit 1\ntrap \'rmdir "$KEYS"\' EXIT\n'
                 'while [ ! -e "$ADMIT" ]; do sleep 0.05; done\n'
                 'while [ "$1" != "--" ]; do shift; done; shift; "$@"\n')
             fake.chmod(0o755)
