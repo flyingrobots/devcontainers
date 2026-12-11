@@ -73,6 +73,11 @@ bin/devrun ninelives ~/git/ninelives --worktree --export report.txt --export-pat
   cargo caches, from a copy without `.cargo/config*` or `rust-toolchain*`, with
   the compiler pinned and the wrappers cleared. Phase 2 runs the command from a
   fresh copy at `/work`, with `--network none` unless `--network` is given.
+- Regenerating `Cargo.lock` after a manifest change: `--fetch` runs
+  `cargo fetch --locked`, which refuses to update a stale lock, and devrun
+  names the recipe when that fails. Drop `--fetch` and run with `--network
+  --export-patch`; cargo updates the lock inside the copy, and the patch
+  carries the new `Cargo.lock` back to the host.
 - Outputs leave only through `--export PATH` (files written under
   `/scratch/out/` in the container) and `--export-patch` (a patch from the
   throwaway repository), into a fresh folder outside every repository

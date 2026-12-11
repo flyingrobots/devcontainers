@@ -8,6 +8,10 @@ version numbers yet, so changes are listed under Unreleased.
 
 ### Fixed
 
+- `devrun --help` and `devrun -h` print the full usage and exit 0, with or
+  without `--` and COMMAND (issue #14). When the pre-command
+  `cargo fetch --locked` fails because `Cargo.lock` is stale, devrun prints a
+  one-line hint naming the working recipe; the README documents it.
 - Two `--commit` runs of different commits of one worktree, started close
   together, could share a build: both copies got their time before either build
   started, so cargo served the first run's binary to the second (issue #12). A
