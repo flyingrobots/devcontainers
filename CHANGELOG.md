@@ -69,6 +69,9 @@ version numbers yet, so changes are listed under Unreleased.
 
 ### Added
 
+- `.coderabbit.yaml` opts the repository into CodeRabbit review of draft pull
+  requests, so automated feedback arrives while the work is still in progress.
+
 - Optional Rust browser image with pinned Node, pnpm and Playwright. Its guarded smoke test installs Chromium, Firefox and WebKit on the run's scratch volume and opens a page in each engine.
 
 - A cap on concurrent command phases: `--max-runs N` or `DEVRUN_MAX_RUNS`
