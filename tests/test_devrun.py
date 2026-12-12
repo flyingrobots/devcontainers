@@ -1655,6 +1655,30 @@ class RunUnderSignal(StateDirEnv):
         self.assertTrue(self.lock_free(lock))
         self.assertEqual(self.daemon.volumes[f"geordi-target-pinned-{self.key}"][devrun.ROLE_LABEL], "target-pinned")
 
+    def test_a_worktree_run_holds_its_targets_lock_while_the_command_runs(self):
+        lock = f"worktree-geordi-{self.key}.lock"
+        held = []
+
+        def start(cmd):
+            if self.is_command(cmd):
+                held.append(not self.lock_free(lock))
+        self.daemon.hooks[("docker", "start")] = start
+        code, err = self.main("--worktree")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(held, [True])
+        self.assertTrue(self.lock_free(lock))
+
+    def test_a_second_worktree_run_of_one_worktree_waits_on_its_targets_lock(self):
+        lock = f"worktree-geordi-{self.key}.lock"
+        fd = devrun._open_lock(self.dir / lock)
+        devrun.fcntl.flock(fd, devrun.fcntl.LOCK_EX)
+        self.addCleanup(os.close, fd)
+        code, err = self.main("--worktree")
+        self.assertEqual(code, 2)
+        self.assertIn("gave up after waiting 0 s for the build target of this worktree"
+                      " (another --worktree run of it is running)", err)
+        self.assertEqual(self.daemon.containers, {})
+
 
 class StaleLockFetch(StateDirEnv):
     """Issue #14: when phase 1 fails on cargo's stale-lock error, the failure names the working
